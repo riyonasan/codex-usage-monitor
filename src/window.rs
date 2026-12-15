@@ -464,42 +464,54 @@ fn default_show_usage_window() -> bool {
     true
 }
 
-fn load_settings(claude_code_available: bool) -> SettingsFile {
+fn load_settings() -> SettingsFile {
     let current_path = settings_path();
     let legacy_path = legacy_settings_path();
     let (settings, migrated) = load_settings_from_paths(&current_path, &legacy_path)
         .unwrap_or_else(|| (SettingsFile::default(), false));
     let settings = normalize_settings(settings);
-    let (settings, claude_auto_disabled) =
-        apply_claude_code_availability(settings, claude_code_available);
-    if migrated || claude_auto_disabled {
+    if migrated {
         save_settings(&settings);
-        if migrated {
-            diagnose::log(format!(
-                "migrated settings from {} to {}",
-                legacy_path.display(),
-                current_path.display()
-            ));
-        }
-        if claude_auto_disabled {
-            diagnose::log(
-                "disabled Claude Code monitoring because no CLI credentials are available",
-            );
-        }
+        diagnose::log(format!(
+            "migrated settings from {} to {}",
+            legacy_path.display(),
+            current_path.display()
+        ));
     }
     settings
 }
 
 fn apply_claude_code_availability(
-    mut settings: SettingsFile,
-    claude_code_available: bool,
-) -> (SettingsFile, bool) {
-    let disabled = settings.show_claude_code && !claude_code_available;
-    if disabled {
-        settings.show_claude_code = false;
-        settings = normalize_settings(settings);
+    show_claude: &mut bool,
+    show_codex: &mut bool,
+    show_antigravity: bool,
+    available: bool,
+) -> bool {
+    if !*show_claude || available {
+        return false;
     }
-    (settings, disabled)
+    *show_claude = false;
+    if !show_antigravity {
+        *show_codex = true;
+    }
+    true
+}
+
+// The CLI check can start WSL and wait on multiple distros. Never perform
+// this probe on the thread that owns the taskbar window.
+fn check_claude_availability() -> bool {
+    let available = poller::claude_code_credentials_available();
+    let mut state = lock_state();
+    let Some(s) = state.as_mut() else {
+        return false;
+    };
+    s.claude_code_available = available;
+    apply_claude_code_availability(
+        &mut s.show_claude_code,
+        &mut s.show_codex,
+        s.show_antigravity,
+        available,
+    )
 }
 
 fn load_settings_from_paths(
@@ -1826,8 +1838,7 @@ pub fn run() {
             diagnose::log("RegisterClassExW returned 0");
         }
 
-        let claude_code_available = poller::claude_code_credentials_available();
-        let settings = load_settings(claude_code_available);
+        let settings = load_settings();
         let language_override = settings.language.as_deref().and_then(LanguageId::from_code);
         let language = localization::resolve_language(language_override);
         let install_channel = updater::current_install_channel();
@@ -1899,7 +1910,7 @@ pub fn run() {
                 antigravity_session_text: "--".to_string(),
                 antigravity_weekly_percent: None,
                 antigravity_weekly_text: "--".to_string(),
-                claude_code_available,
+                claude_code_available: false,
                 show_claude_code: settings.show_claude_code,
                 show_codex: settings.show_codex,
                 show_antigravity: settings.show_antigravity,
@@ -2598,10 +2609,13 @@ fn arm_poll_timer(hwnd: HWND) {
 }
 
 fn request_poll(hwnd: HWND, trigger: Trigger) {
-    let batch = {
+    let (batch, check_after_poll) = {
         let mut state = lock_state();
         let Some(s) = state.as_mut() else { return };
-        s.polling.begin(s.poll_config(), trigger, Clock::now())
+        (
+            s.polling.begin(s.poll_config(), trigger, Clock::now()),
+            trigger == Trigger::Startup && !s.show_claude_code,
+        )
     };
     arm_poll_timer(hwnd);
     let Some(batch) = batch else { return };
@@ -2609,6 +2623,13 @@ fn request_poll(hwnd: HWND, trigger: Trigger) {
     if let Err(error) = std::thread::Builder::new()
         .name("usage-poll".into())
         .spawn(move || {
+            let layout_changed =
+                trigger == Trigger::Startup && !check_after_poll && check_claude_availability();
+            if layout_changed {
+                // The old batch is invalidated by the config change. The next
+                // timer will fetch each newly enabled service with fresh settings.
+                save_state_settings();
+            }
             let completed = batch.execute(|generation, config| {
                 lock_state()
                     .as_ref()
@@ -2622,9 +2643,12 @@ fn request_poll(hwnd: HWND, trigger: Trigger) {
                 let _ = PostMessageW(
                     target.to_hwnd(),
                     WM_APP_USAGE_UPDATED,
-                    WPARAM(changed as usize),
-                    LPARAM(0),
+                    WPARAM((changed || layout_changed) as usize),
+                    LPARAM(layout_changed as isize),
                 );
+            }
+            if check_after_poll {
+                check_claude_availability();
             }
         })
     {
@@ -3047,6 +3071,9 @@ unsafe extern "system" fn wnd_proc(
             arm_poll_timer(hwnd);
             if wparam.0 == 0 {
                 return LRESULT(0);
+            }
+            if lparam.0 != 0 {
+                position_at_taskbar();
             }
             check_theme_change();
             check_language_change();
@@ -4715,18 +4742,16 @@ mod tests {
 
     #[test]
     fn unavailable_claude_cli_is_disabled_without_disabling_codex() {
-        let settings = SettingsFile {
-            show_claude_code: true,
-            show_codex: false,
-            show_antigravity: false,
-            ..SettingsFile::default()
-        };
-
-        let (settings, changed) = apply_claude_code_availability(settings, false);
-
-        assert!(changed);
-        assert!(!settings.show_claude_code);
-        assert!(settings.show_codex);
+        for (selected, available, other, expected) in [
+            (true, false, false, (false, true, true)),
+            (true, false, true, (false, false, true)),
+            (true, true, false, (true, false, false)),
+            (false, true, true, (false, false, false)),
+        ] {
+            let (mut claude, mut codex) = (selected, false);
+            let changed = apply_claude_code_availability(&mut claude, &mut codex, other, available);
+            assert_eq!((claude, codex, changed), expected);
+        }
     }
 
     #[test]

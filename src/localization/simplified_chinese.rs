@@ -76,7 +76,8 @@ pub(super) const STRINGS: Strings = Strings {
     token_expired_body:
         "请在终端中运行 'claude'，输入 '/login' 并按提示重新登录。完成后请刷新或重启本工具。",
     codex_token_expired_title: "Codex 登录已失效",
-    codex_token_expired_body: "请在终端中运行 'codex' 并按提示重新登录。完成后请刷新或重启本工具。",
+    codex_token_expired_body:
+        "请在终端运行 'codex login'。检测到认证文件变更后，将自动重新获取额度。",
     antigravity_token_expired_title: "Antigravity 登录已失效",
     antigravity_token_expired_body: "请打开 Antigravity 并重新登录。完成后请刷新或重启本工具。",
     codex_window_title: "Codex 用量监控",

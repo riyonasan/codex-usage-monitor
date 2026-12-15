@@ -504,12 +504,8 @@ fn blue_needs_fast_pace_margin_and_retains_exactly_fifteen_points() {
     let pause = assess(Window::Session, &samples, false);
     assert_eq!((pause.level, pause.basis), (Normal, Basis::Variable));
     close(pause.forecast, 7.2);
-    let steady = points(HOUR, &[(-HOUR, 75.), (-900, 82.5), (0, 85.)]);
     // Exactly 15 left at reset with zero recent consumption.
-    let mut stable = steady;
-    for sample in &mut stable {
-        sample.used = 85.;
-    }
+    let stable = points(HOUR, &[(-HOUR, 85.), (-900, 85.), (0, 85.)]);
     assert_eq!(assess(Window::Session, &stable, true).level, Surplus);
     assert_eq!(assess(Window::Session, &stable, false).level, Normal);
     let week = assess(Window::Weekly, &days(&[0., 0., 16.], 45., 3 * DAY), false);

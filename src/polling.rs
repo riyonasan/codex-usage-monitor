@@ -318,8 +318,9 @@ impl Controller {
             let (usage, notify) = service.accept(reply, now, completed.manual);
             if let Some(error) = service.error {
                 crate::diagnose::log(format!(
-                    "{provider:?} usage poll failed: {}",
-                    error.category()
+                    "{provider:?} usage poll failed: {} next_check_ms={}",
+                    error.category(),
+                    service.wait(now, config.interval).as_millis()
                 ));
             }
             *data.slot(provider) = usage;

@@ -75,7 +75,7 @@ pub(super) const STRINGS: Strings = Strings {
     token_expired_title: "Ошибка авторизации Claude Code",
     token_expired_body: "Запустите 'claude' в терминале, затем используйте '/login' и следуйте инструкциям. После этого обновите или перезапустите приложение.",
     codex_token_expired_title: "Ошибка авторизации Codex",
-    codex_token_expired_body: "Запустите 'codex' в терминале и следуйте инструкциям для входа. После этого обновите или перезапустите приложение.",
+    codex_token_expired_body: "Выполните 'codex login' в терминале. После изменения файла авторизации данные обновятся автоматически.",
     antigravity_token_expired_title: "Ошибка авторизации Antigravity",
     antigravity_token_expired_body: "Откройте Antigravity и войдите снова. После этого обновите или перезапустите приложение.",
     codex_window_title: "Монитор использования Codex",
