@@ -208,7 +208,7 @@ impl History {
 }
 
 pub fn five_hour(section: &UsageSection, now: SystemTime) -> Level {
-    if !valid_percentage(section.percentage) {
+    if !section.percentage.is_some_and(valid_percentage) {
         return Level::Normal;
     }
 
@@ -222,7 +222,9 @@ pub fn five_hour(section: &UsageSection, now: SystemTime) -> Level {
         return Level::Normal;
     }
 
-    let remaining = 100.0 - section.percentage;
+    let Some(remaining) = section.remaining() else {
+        return Level::Normal;
+    };
     if !remaining.is_finite() {
         return Level::Normal;
     }
@@ -267,7 +269,7 @@ fn recent_per_day(samples: &[Sample]) -> Option<f64> {
 }
 
 fn budget_per_day(section: &UsageSection, now: SystemTime) -> Option<f64> {
-    if !valid_percentage(section.percentage) {
+    if !section.percentage.is_some_and(valid_percentage) {
         return None;
     }
 
@@ -277,7 +279,7 @@ fn budget_per_day(section: &UsageSection, now: SystemTime) -> Option<f64> {
         return None;
     }
 
-    let remaining = (100.0 - section.percentage).clamp(0.0, 100.0);
+    let remaining = section.remaining()?;
     let budget = remaining / (seconds_until_reset / DAY_SECONDS);
     budget.is_finite().then_some(budget)
 }
@@ -301,13 +303,13 @@ fn prediction_level(budget: Option<f64>, recent: Option<f64>) -> Level {
 
 impl Sample {
     fn from_section(section: &UsageSection, now: SystemTime) -> Option<Self> {
-        if !valid_percentage(section.percentage) {
+        if !section.percentage.is_some_and(valid_percentage) {
             return None;
         }
 
         Some(Self {
             timestamp: system_time_seconds(now)?,
-            used: section.percentage,
+            used: section.percentage?,
             reset: section.resets_at.and_then(system_time_seconds),
         })
     }
@@ -353,7 +355,7 @@ mod tests {
 
     fn section(percentage: f64, resets_at: Option<SystemTime>) -> UsageSection {
         UsageSection {
-            percentage,
+            percentage: Some(percentage),
             resets_at,
         }
     }

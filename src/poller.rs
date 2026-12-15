@@ -75,7 +75,7 @@ struct UsageResponse {
 
 #[derive(Deserialize)]
 struct UsageBucket {
-    utilization: f64,
+    utilization: Option<f64>,
     resets_at: Option<String>,
 }
 
@@ -92,19 +92,22 @@ struct CodexTokenData {
 
 #[derive(Deserialize)]
 struct CodexUsageResponse {
-    rate_limit: Option<Option<Box<CodexRateLimitDetails>>>,
+    rate_limit: Option<CodexRateLimitDetails>,
 }
 
 #[derive(Deserialize)]
 struct CodexRateLimitDetails {
-    primary_window: Option<Option<Box<CodexRateLimitWindow>>>,
-    secondary_window: Option<Option<Box<CodexRateLimitWindow>>>,
+    primary_window: Option<CodexRateLimitWindow>,
+    secondary_window: Option<CodexRateLimitWindow>,
 }
 
 #[derive(Deserialize)]
 struct CodexRateLimitWindow {
-    used_percent: f64,
-    reset_at: i64,
+    // Keep an invalid field from hiding a valid sibling window.
+    #[serde(default)]
+    used_percent: serde_json::Value,
+    #[serde(default)]
+    reset_at: serde_json::Value,
     limit_window_seconds: Option<u64>,
 }
 
@@ -765,19 +768,17 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
-    let mut data = UsageData::default();
-
-    if let Some(bucket) = &response.five_hour {
-        data.session.percentage = bucket.utilization;
-        data.session.resets_at = parse_iso8601(bucket.resets_at.as_deref());
+    let section = |bucket: Option<UsageBucket>| {
+        bucket
+            .map(|b| UsageSection::new(b.utilization, parse_iso8601(b.resets_at.as_deref())))
+            .unwrap_or_default()
+    };
+    Ok(UsageData {
+        session: section(response.five_hour),
+        weekly: section(response.seven_day),
+        ..UsageData::default()
     }
-
-    if let Some(bucket) = &response.seven_day {
-        data.weekly.percentage = bucket.utilization;
-        data.weekly.resets_at = parse_iso8601(bucket.resets_at.as_deref());
-    }
-
-    Ok(Some(data))
+    .available())
 }
 
 fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
@@ -820,7 +821,9 @@ fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
         let hs = response.header("anthropic-ratelimit-unified-status");
 
         if h5.is_some() || h7.is_some() || hs.is_some() {
-            return Ok(parse_rate_limit_headers(&response));
+            return parse_rate_limit_headers(&response)
+                .available()
+                .ok_or(PollError::RequestFailed);
         }
     }
 
@@ -828,41 +831,36 @@ fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
 }
 
 fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
-    let mut data = UsageData::default();
+    let mut session = get_header_f64(response, "anthropic-ratelimit-unified-5h-utilization");
+    let mut weekly = get_header_f64(response, "anthropic-ratelimit-unified-7d-utilization");
+    let mut session_reset = get_header_i64(response, "anthropic-ratelimit-unified-5h-reset");
+    let mut weekly_reset = get_header_i64(response, "anthropic-ratelimit-unified-7d-reset");
 
-    data.session.percentage =
-        get_header_f64(response, "anthropic-ratelimit-unified-5h-utilization") * 100.0;
-    data.session.resets_at = unix_to_system_time(get_header_i64(
-        response,
-        "anthropic-ratelimit-unified-5h-reset",
-    ));
-
-    data.weekly.percentage =
-        get_header_f64(response, "anthropic-ratelimit-unified-7d-utilization") * 100.0;
-    data.weekly.resets_at = unix_to_system_time(get_header_i64(
-        response,
-        "anthropic-ratelimit-unified-7d-reset",
-    ));
-
-    let overall_reset = get_header_i64(response, "anthropic-ratelimit-unified-reset");
-
-    if data.session.percentage == 0.0 && data.weekly.percentage == 0.0 {
-        let status = response.header("anthropic-ratelimit-unified-status");
-        if status == Some("rejected") {
-            let claim = response.header("anthropic-ratelimit-unified-representative-claim");
-            match claim {
-                Some("five_hour") => data.session.percentage = 100.0,
-                Some("seven_day") => data.weekly.percentage = 100.0,
-                _ => {}
+    if response.header("anthropic-ratelimit-unified-status") == Some("rejected")
+        && session.unwrap_or_default() == 0.0
+        && weekly.unwrap_or_default() == 0.0
+    {
+        let overall = get_header_i64(response, "anthropic-ratelimit-unified-reset");
+        match response.header("anthropic-ratelimit-unified-representative-claim") {
+            Some("five_hour") => {
+                session = Some(1.0);
+                session_reset = session_reset.or(overall);
             }
-        }
-
-        if data.session.resets_at.is_none() && overall_reset.is_some() {
-            data.session.resets_at = unix_to_system_time(overall_reset);
+            Some("seven_day") => {
+                weekly = Some(1.0);
+                weekly_reset = weekly_reset.or(overall);
+            }
+            _ => {}
         }
     }
-
-    data
+    UsageData {
+        session: UsageSection::new(
+            session.map(|n| n * 100.0),
+            unix_to_system_time(session_reset),
+        ),
+        weekly: UsageSection::new(weekly.map(|n| n * 100.0), unix_to_system_time(weekly_reset)),
+        ..UsageData::default()
+    }
 }
 
 fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData, PollError> {
@@ -897,48 +895,34 @@ fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData,
 }
 
 fn codex_usage_from_response(response: CodexUsageResponse) -> Option<UsageData> {
-    let details = *response.rate_limit.flatten()?;
+    let details = response.rate_limit?;
     let mut data = UsageData::default();
-    let mut has_session = false;
-    let mut has_weekly = false;
-
-    let primary = details.primary_window.flatten();
-    let secondary = details.secondary_window.flatten();
-
-    for window in [primary.as_deref(), secondary.as_deref()]
-        .into_iter()
-        .flatten()
-    {
+    let primary = details.primary_window.as_ref();
+    let secondary = details.secondary_window.as_ref();
+    for window in [primary, secondary].into_iter().flatten() {
         match codex_window_kind(window) {
-            Some(UsageWindowKind::Session) if !has_session => {
+            Some(UsageWindowKind::Session) if data.session.percentage.is_none() => {
                 data.session = codex_section_from_window(window);
-                has_session = true;
             }
-            Some(UsageWindowKind::Weekly) if !has_weekly => {
+            Some(UsageWindowKind::Weekly) if data.weekly.percentage.is_none() => {
                 data.weekly = codex_section_from_window(window);
-                has_weekly = true;
             }
             _ => {}
         }
     }
 
-    // Older responses did not include a window duration. Preserve their
-    // positional meaning while avoiding overwriting a duration-classified
-    // window from the newer response shape.
-    if let Some(window) = primary
-        .as_deref()
-        .filter(|window| window.limit_window_seconds.is_none() && !has_session)
+    // Legacy responses had no durations. Prefer an explicit duration above.
+    if let Some(window) =
+        primary.filter(|w| w.limit_window_seconds.is_none() && data.session.percentage.is_none())
     {
         data.session = codex_section_from_window(window);
     }
-    if let Some(window) = secondary
-        .as_deref()
-        .filter(|window| window.limit_window_seconds.is_none() && !has_weekly)
+    if let Some(window) =
+        secondary.filter(|w| w.limit_window_seconds.is_none() && data.weekly.percentage.is_none())
     {
         data.weekly = codex_section_from_window(window);
     }
-
-    Some(data)
+    data.available()
 }
 
 fn codex_window_kind(window: &CodexRateLimitWindow) -> Option<UsageWindowKind> {
@@ -952,10 +936,10 @@ fn codex_window_kind(window: &CodexRateLimitWindow) -> Option<UsageWindowKind> {
 }
 
 fn codex_section_from_window(window: &CodexRateLimitWindow) -> UsageSection {
-    UsageSection {
-        percentage: window.used_percent,
-        resets_at: unix_to_system_time(Some(window.reset_at)),
-    }
+    UsageSection::new(
+        window.used_percent.as_f64(),
+        unix_to_system_time(window.reset_at.as_i64()),
+    )
 }
 
 fn antigravity_credential_watch_signature() -> String {
@@ -1009,7 +993,11 @@ fn fetch_antigravity_usage_from_endpoint(
     let session = fetch_antigravity_model_quota(base_url, token, project.as_deref())?;
     let weekly = UsageSection::default();
 
-    Ok(UsageData { session, weekly })
+    Ok(UsageData {
+        session,
+        weekly,
+        ..UsageData::default()
+    })
 }
 
 fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<String>, PollError> {
@@ -1131,9 +1119,11 @@ fn fetch_antigravity_quota_summary(
 }
 
 fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSection> {
-    let remaining = quota.remaining_fraction?.clamp(0.0, 1.0);
+    let remaining = quota
+        .remaining_fraction
+        .filter(|n| (0.0..=1.0).contains(n))?;
     Some(UsageSection {
-        percentage: (1.0 - remaining) * 100.0,
+        percentage: Some((1.0 - remaining) * 100.0),
         resets_at: parse_iso8601(quota.reset_time.as_deref()),
     })
 }
@@ -1141,9 +1131,11 @@ fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSe
 fn antigravity_section_from_summary_bucket(
     bucket: &AntigravityQuotaSummaryBucket,
 ) -> Option<UsageSection> {
-    let remaining = bucket.remaining_fraction?.clamp(0.0, 1.0);
+    let remaining = bucket
+        .remaining_fraction
+        .filter(|n| (0.0..=1.0).contains(n))?;
     Some(UsageSection {
-        percentage: (1.0 - remaining) * 100.0,
+        percentage: Some((1.0 - remaining) * 100.0),
         resets_at: parse_iso8601(bucket.reset_time.as_deref()),
     })
 }
@@ -1235,11 +1227,8 @@ fn is_antigravity_display_model(model: &str) -> bool {
         || model.starts_with("imagen")
 }
 
-fn get_header_f64(response: &ureq::Response, name: &str) -> f64 {
-    response
-        .header(name)
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0)
+fn get_header_f64(response: &ureq::Response, name: &str) -> Option<f64> {
+    response.header(name).and_then(|s| s.parse::<f64>().ok())
 }
 
 fn get_header_i64(response: &ureq::Response, name: &str) -> Option<i64> {
@@ -1251,7 +1240,7 @@ fn unix_to_system_time(unix_secs: Option<i64>) -> Option<SystemTime> {
     if secs < 0 {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
 }
 
 struct Credentials {
@@ -1616,11 +1605,14 @@ pub fn format_line(
     show_remaining_in_chinese: bool,
     window: UsageWindowKind,
 ) -> String {
+    let Some(remaining) = section.remaining() else {
+        return "--".to_string();
+    };
     if show_remaining_in_chinese {
-        return format_simplified_chinese_line(section, window);
+        return format_simplified_chinese_line(section, remaining, window);
     }
 
-    let pct = format!("{:.0}%", remaining_percentage(section.percentage));
+    let pct = format!("{remaining:.0}%");
     let cd = format_countdown(section.resets_at, strings);
     if cd.is_empty() {
         pct
@@ -1629,8 +1621,11 @@ pub fn format_line(
     }
 }
 
-fn format_simplified_chinese_line(section: &UsageSection, window: UsageWindowKind) -> String {
-    let remaining = remaining_percentage(section.percentage);
+fn format_simplified_chinese_line(
+    section: &UsageSection,
+    remaining: f64,
+    window: UsageWindowKind,
+) -> String {
     let reset = section
         .resets_at
         .and_then(native_interop::system_time_to_local);
@@ -1755,10 +1750,10 @@ mod tests {
     fn usage_with_session_percent(percentage: f64) -> UsageData {
         UsageData {
             session: UsageSection {
-                percentage,
+                percentage: Some(percentage),
                 resets_at: None,
             },
-            weekly: UsageSection::default(),
+            ..UsageData::default()
         }
     }
 
@@ -1787,10 +1782,46 @@ mod tests {
 
         let usage = codex_usage_from_response(response).expect("rate limit should be available");
 
-        assert_eq!(usage.session.percentage, 0.0);
+        assert_eq!(usage.session.percentage, None);
         assert!(usage.session.resets_at.is_none());
-        assert_eq!(usage.weekly.percentage, 21.0);
+        assert_eq!(usage.weekly.percentage, Some(21.0));
         assert!(usage.weekly.resets_at.is_some());
+    }
+
+    #[test]
+    fn invalid_windows_never_create_a_full_quota_or_mask_a_valid_zero() {
+        let decode = |value| codex_usage_from_response(serde_json::from_value(value).unwrap());
+        for used in [
+            serde_json::json!(-1),
+            serde_json::json!(101),
+            serde_json::json!(null),
+            serde_json::json!("bad"),
+        ] {
+            let invalid = serde_json::json!({"used_percent": used, "reset_at": 100});
+            assert!(decode(serde_json::json!({"rate_limit":{"primary_window":invalid}})).is_none());
+            let data = decode(serde_json::json!({"rate_limit":{
+                "primary_window":invalid, "secondary_window":{"used_percent":0}
+            }}))
+            .unwrap();
+            assert_eq!(data.session, UsageSection::default());
+            assert_eq!(data.weekly.remaining(), Some(100.0));
+            assert_eq!(data.weekly.resets_at, None);
+            for language in crate::localization::LanguageId::ALL {
+                assert_eq!(
+                    format_line(
+                        &data.session,
+                        language.strings(),
+                        language == crate::localization::LanguageId::SimplifiedChinese,
+                        UsageWindowKind::Session
+                    ),
+                    "--"
+                );
+            }
+        }
+        assert!(decode(serde_json::json!({"rate_limit":{}})).is_none());
+        assert!(decode(serde_json::json!({"rate_limit":null})).is_none());
+        assert_eq!(UsageSection::new(Some(f64::NAN), None).remaining(), None);
+        assert_eq!(unix_to_system_time(Some(i64::MAX)), None);
     }
 
     #[test]
@@ -1813,8 +1844,8 @@ mod tests {
 
         let usage = codex_usage_from_response(response).expect("rate limit should be available");
 
-        assert_eq!(usage.session.percentage, 18.0);
-        assert_eq!(usage.weekly.percentage, 33.0);
+        assert_eq!(usage.session.percentage, Some(18.0));
+        assert_eq!(usage.weekly.percentage, Some(33.0));
     }
 
     #[test]
@@ -1837,7 +1868,7 @@ mod tests {
         assert_eq!(strings.session_window, "5h");
         assert_eq!(strings.weekly_window, "7d");
         let section = UsageSection {
-            percentage: 30.0,
+            percentage: Some(30.0),
             resets_at: None,
         };
         assert_eq!(
@@ -1877,7 +1908,7 @@ mod tests {
         .expect("codex data should keep the poll successful");
 
         assert!(data.claude_code.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, 42.0);
+        assert_eq!(data.codex.unwrap().session.percentage, Some(42.0));
     }
 
     #[test]
@@ -1892,7 +1923,7 @@ mod tests {
         )
         .expect("claude data should keep the poll successful");
 
-        assert_eq!(data.claude_code.unwrap().session.percentage, 64.0);
+        assert_eq!(data.claude_code.unwrap().session.percentage, Some(64.0));
         assert!(data.codex.is_none());
     }
 
@@ -1924,7 +1955,7 @@ mod tests {
         .expect("codex data should keep the poll successful");
 
         assert!(data.antigravity.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, 42.0);
+        assert_eq!(data.codex.unwrap().session.percentage, Some(42.0));
     }
 
     #[test]
@@ -1977,8 +2008,8 @@ mod tests {
         let usage =
             antigravity_usage_from_summary(response).expect("Gemini quota should be selected");
 
-        assert!((usage.weekly.percentage - 0.695705).abs() < 0.000001);
-        assert!((usage.session.percentage - 4.17425).abs() < 0.000001);
+        assert!((usage.weekly.percentage.unwrap() - 0.695705).abs() < 0.000001);
+        assert!((usage.session.percentage.unwrap() - 4.17425).abs() < 0.000001);
         assert!(usage.weekly.resets_at.is_some());
         assert!(usage.session.resets_at.is_some());
     }

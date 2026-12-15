@@ -66,17 +66,17 @@ struct AppState {
     language: LanguageId,
     install_channel: InstallChannel,
 
-    session_percent: f64,
+    session_percent: Option<f64>,
     session_text: String,
-    weekly_percent: f64,
+    weekly_percent: Option<f64>,
     weekly_text: String,
-    codex_session_percent: f64,
+    codex_session_percent: Option<f64>,
     codex_session_text: String,
-    codex_weekly_percent: f64,
+    codex_weekly_percent: Option<f64>,
     codex_weekly_text: String,
-    antigravity_session_percent: f64,
+    antigravity_session_percent: Option<f64>,
     antigravity_session_text: String,
-    antigravity_weekly_percent: f64,
+    antigravity_weekly_percent: Option<f64>,
     antigravity_weekly_text: String,
     claude_code_available: bool,
     show_claude_code: bool,
@@ -161,7 +161,7 @@ const IDM_MONITOR_BASE: u16 = 100;
 
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
-const WM_APP_RESTORE_TASKBAR_ORDER: u32 = WM_APP + 3;
+const WM_APP_RESTORE_TASKBAR_ORDER: u32 = WM_APP + 4;
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
@@ -726,6 +726,9 @@ fn append_quota_alert(
     window_label: &str,
     section: &crate::models::UsageSection,
 ) {
+    let Some(remaining) = section.remaining() else {
+        return;
+    };
     let prefix = format!("{provider_key}:{window_key}:");
     let reset_key = section
         .resets_at
@@ -735,7 +738,7 @@ fn append_quota_alert(
     let key = format!("{prefix}{reset_key}");
     notified.retain(|existing| !existing.starts_with(&prefix) || existing == &key);
 
-    let remaining = poller::remaining_percentage(section.percentage).round() as u8;
+    let remaining = remaining.round() as u8;
     if remaining > threshold || !notified.insert(key) {
         return;
     }
@@ -1098,17 +1101,12 @@ fn refresh_usage_texts(state: &mut AppState) {
             show_remaining,
             poller::UsageWindowKind::Session,
         );
-        state.antigravity_weekly_text =
-            if antigravity.weekly.resets_at.is_none() && antigravity.weekly.percentage == 0.0 {
-                "--".to_string()
-            } else {
-                poller::format_line(
-                    &antigravity.weekly,
-                    strings,
-                    show_remaining,
-                    poller::UsageWindowKind::Weekly,
-                )
-            };
+        state.antigravity_weekly_text = poller::format_line(
+            &antigravity.weekly,
+            strings,
+            show_remaining,
+            poller::UsageWindowKind::Weekly,
+        );
     } else if state.show_antigravity {
         state.antigravity_session_text = "!".to_string();
         state.antigravity_weekly_text = "!".to_string();
@@ -1641,8 +1639,10 @@ fn usage_layout_widths(language: LanguageId) -> (i32, i32) {
     }
 }
 
-fn usage_percent_for_display(_language: LanguageId, used_percentage: f64) -> f64 {
-    poller::remaining_percentage(used_percentage)
+fn usage_percent_for_display(_language: LanguageId, used_percentage: Option<f64>) -> f64 {
+    used_percentage
+        .map(poller::remaining_percentage)
+        .unwrap_or_default()
 }
 
 fn total_widget_width_for(active_models: i32, language: LanguageId) -> i32 {
@@ -1868,17 +1868,17 @@ pub fn run() {
                 language_override,
                 language,
                 install_channel,
-                session_percent: 0.0,
+                session_percent: None,
                 session_text: "--".to_string(),
-                weekly_percent: 0.0,
+                weekly_percent: None,
                 weekly_text: "--".to_string(),
-                codex_session_percent: 0.0,
+                codex_session_percent: None,
                 codex_session_text: "--".to_string(),
-                codex_weekly_percent: 0.0,
+                codex_weekly_percent: None,
                 codex_weekly_text: "--".to_string(),
-                antigravity_session_percent: 0.0,
+                antigravity_session_percent: None,
                 antigravity_session_text: "--".to_string(),
-                antigravity_weekly_percent: 0.0,
+                antigravity_weekly_percent: None,
                 antigravity_weekly_text: "--".to_string(),
                 claude_code_available,
                 show_claude_code: settings.show_claude_code,
@@ -2366,17 +2366,17 @@ fn paint_content(
     track: &Color,
     language: LanguageId,
     strings: Strings,
-    session_pct: f64,
+    session_pct: Option<f64>,
     session_text: &str,
-    weekly_pct: f64,
+    weekly_pct: Option<f64>,
     weekly_text: &str,
-    codex_session_pct: f64,
+    codex_session_pct: Option<f64>,
     codex_session_text: &str,
-    codex_weekly_pct: f64,
+    codex_weekly_pct: Option<f64>,
     codex_weekly_text: &str,
-    antigravity_session_pct: f64,
+    antigravity_session_pct: Option<f64>,
     antigravity_session_text: &str,
-    antigravity_weekly_pct: f64,
+    antigravity_weekly_pct: Option<f64>,
     antigravity_weekly_text: &str,
     show_claude_code: bool,
     show_codex: bool,
@@ -2604,22 +2604,22 @@ fn do_poll(send_hwnd: SendHwnd) {
                     s.session_percent = claude_code.session.percentage;
                     s.weekly_percent = claude_code.weekly.percentage;
                 } else if s.show_claude_code {
-                    s.session_percent = 0.0;
-                    s.weekly_percent = 0.0;
+                    s.session_percent = None;
+                    s.weekly_percent = None;
                 }
                 if let Some(codex) = data.codex.as_ref() {
                     s.codex_session_percent = codex.session.percentage;
                     s.codex_weekly_percent = codex.weekly.percentage;
                 } else if s.show_codex {
-                    s.codex_session_percent = 0.0;
-                    s.codex_weekly_percent = 0.0;
+                    s.codex_session_percent = None;
+                    s.codex_weekly_percent = None;
                 }
                 if let Some(antigravity) = data.antigravity.as_ref() {
                     s.antigravity_session_percent = antigravity.session.percentage;
                     s.antigravity_weekly_percent = antigravity.weekly.percentage;
                 } else if s.show_antigravity {
-                    s.antigravity_session_percent = 0.0;
-                    s.antigravity_weekly_percent = 0.0;
+                    s.antigravity_session_percent = None;
+                    s.antigravity_weekly_percent = None;
                 }
                 // Stop fast-poll if reset data is now fresh
                 if !poller::app_is_past_reset(&data) {
@@ -2630,7 +2630,7 @@ fn do_poll(send_hwnd: SendHwnd) {
 
                 quota_alerts = collect_low_quota_alerts(s, &data);
                 if let Some(codex) = data.codex.as_ref() {
-                    s.pace_history.record(&codex.weekly, SystemTime::now());
+                    s.pace_history.record(&codex.weekly, codex.observed_at);
                 }
                 s.data = Some(data);
                 s.last_poll_ok = true;
@@ -2919,7 +2919,9 @@ fn tray_reposition_is_suppressed() -> bool {
 fn restore_taskbar_order() {
     let target = {
         let state = lock_state();
-        state.as_ref().filter(|s| s.embedded && s.widget_visible)
+        state
+            .as_ref()
+            .filter(|s| s.embedded && s.widget_visible)
             .and_then(|s| s.taskbar_hwnd.map(|parent| (s.hwnd.to_hwnd(), parent)))
     };
     if let Some((hwnd, parent)) = target {
@@ -2928,8 +2930,16 @@ fn restore_taskbar_order() {
                 && GetWindow(hwnd, GW_HWNDPREV).is_ok_and(|previous| !previous.is_invalid())
             {
                 // HWND_TOP only reorders siblings; never raise the taskbar itself.
-                if SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER).is_err()
+                if SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+                .is_err()
                 {
                     diagnose::log("unable to restore taskbar child order");
                 }
@@ -4524,6 +4534,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_clicks_and_monitor_restore_have_separate_messages() {
+        let messages = [
+            WM_APP_USAGE_UPDATED,
+            WM_APP_UPDATE_CHECK_COMPLETE,
+            WM_APP_TRAY,
+            WM_APP_RESTORE_TASKBAR_ORDER,
+        ];
+        assert_eq!(BTreeSet::from(messages).len(), messages.len());
+    }
+
+    #[test]
+    fn missing_window_has_no_fill_and_preserves_alert_key() {
+        assert_eq!(usage_percent_for_display(LanguageId::Japanese, None), 0.0);
+        let original = BTreeSet::from(["codex:session:2000000000".to_string()]);
+        let mut notified = original.clone();
+        let mut alerts = Vec::new();
+        append_quota_alert(
+            &mut alerts,
+            &mut notified,
+            20,
+            LanguageId::Japanese,
+            tray_icon::TrayIconKind::Codex,
+            "codex",
+            "Codex",
+            "session",
+            "5h",
+            &crate::models::UsageSection::default(),
+        );
+        assert!(alerts.is_empty());
+        assert_eq!(notified, original);
+    }
+
+    #[test]
     fn widget_gauge_and_text_both_show_remaining() {
         for language in [
             LanguageId::Japanese,
@@ -4531,9 +4574,9 @@ mod tests {
             LanguageId::SimplifiedChinese,
         ] {
             for (used, remaining) in [(0.0, 100.0), (25.0, 75.0), (100.0, 0.0)] {
-                assert_eq!(usage_percent_for_display(language, used), remaining);
+                assert_eq!(usage_percent_for_display(language, Some(used)), remaining);
                 let section = crate::models::UsageSection {
-                    percentage: used,
+                    percentage: Some(used),
                     resets_at: None,
                 };
                 let text = poller::format_line(
@@ -4777,7 +4820,7 @@ mod tests {
         let mut notified = BTreeSet::new();
         let first_reset = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
         let first = crate::models::UsageSection {
-            percentage: 85.0,
+            percentage: Some(85.0),
             resets_at: Some(first_reset),
         };
 
@@ -4809,7 +4852,7 @@ mod tests {
         assert!(alerts[0].message.contains("仅剩 15%"));
 
         let next = crate::models::UsageSection {
-            percentage: 90.0,
+            percentage: Some(90.0),
             resets_at: Some(first_reset + Duration::from_secs(18_000)),
         };
         append_quota_alert(
