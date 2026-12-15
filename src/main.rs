@@ -6,6 +6,7 @@ mod models;
 mod native_interop;
 mod pace;
 mod poller;
+mod polling;
 mod theme;
 mod tray_icon;
 mod updater;

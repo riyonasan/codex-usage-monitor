@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 
 use crate::diagnose;
 use crate::localization::Strings;
-use crate::models::{AppUsageData, UsageData, UsageSection};
+use crate::models::{UsageData, UsageSection};
 use crate::native_interop;
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -36,6 +36,7 @@ pub enum PollError {
     RateLimited,
     ServerError,
     RequestFailed,
+    NoWindows,
 }
 
 pub use crate::models::UsageWindowKind;
@@ -50,6 +51,7 @@ impl PollError {
             Self::RateLimited => "rate_limited",
             Self::ServerError => "server_error",
             Self::RequestFailed => "invalid_response",
+            Self::NoWindows => "missing_windows",
         }
     }
 }
@@ -58,6 +60,7 @@ impl PollError {
 pub enum CredentialWatchMode {
     ActiveSource,
     AllSources,
+    Codex,
     Antigravity,
 }
 
@@ -197,20 +200,38 @@ extern "system" {
     fn CredFree(buffer: *mut c_void);
 }
 
-pub fn poll(
-    show_claude_code: bool,
-    show_codex: bool,
-    show_antigravity: bool,
-    allow_model_calls: bool,
-) -> Result<AppUsageData, PollError> {
-    poll_with(
-        show_claude_code,
-        show_codex,
-        show_antigravity,
-        || poll_claude_code(allow_model_calls),
-        || poll_codex(allow_model_calls),
-        poll_antigravity,
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Provider {
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Antigravity];
+
+    pub fn poll(self, allow_model_calls: impl Fn() -> bool) -> Result<UsageData, PollError> {
+        match self {
+            Self::Claude => poll_claude_code(allow_model_calls),
+            Self::Codex => poll_codex(allow_model_calls),
+            Self::Antigravity => poll_antigravity(),
+        }
+    }
+
+    pub fn watch(self, error: PollError) -> Option<CredentialWatchMode> {
+        if !matches!(
+            error,
+            PollError::AuthRequired | PollError::TokenExpired | PollError::NoCredentials
+        ) {
+            return None;
+        }
+        Some(match self {
+            Self::Codex => CredentialWatchMode::Codex,
+            Self::Antigravity => CredentialWatchMode::Antigravity,
+            Self::Claude if error == PollError::NoCredentials => CredentialWatchMode::AllSources,
+            Self::Claude => CredentialWatchMode::ActiveSource,
+        })
+    }
 }
 
 /// Whether Claude Code CLI credentials are available from a supported source.
@@ -219,62 +240,7 @@ pub fn claude_code_credentials_available() -> bool {
     read_first_credentials().is_some()
 }
 
-fn poll_with(
-    show_claude_code: bool,
-    show_codex: bool,
-    show_antigravity: bool,
-    mut poll_claude_code: impl FnMut() -> Result<UsageData, PollError>,
-    mut poll_codex: impl FnMut() -> Result<UsageData, PollError>,
-    mut poll_antigravity: impl FnMut() -> Result<UsageData, PollError>,
-) -> Result<AppUsageData, PollError> {
-    let mut data = AppUsageData::default();
-    let mut first_error = None;
-    let active_provider_count = show_claude_code as u8 + show_codex as u8 + show_antigravity as u8;
-
-    if show_claude_code {
-        match poll_claude_code() {
-            Ok(claude_code) => data.claude_code = Some(claude_code),
-            Err(error) => {
-                if active_provider_count > 1 {
-                    diagnose::log(format!("Claude Code usage poll failed: {error:?}"));
-                }
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if show_codex {
-        match poll_codex() {
-            Ok(codex) => data.codex = Some(codex),
-            Err(error) => {
-                if active_provider_count > 1 {
-                    diagnose::log(format!("Codex usage poll failed: {error:?}"));
-                }
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if show_antigravity {
-        match poll_antigravity() {
-            Ok(antigravity) => data.antigravity = Some(antigravity),
-            Err(error) => {
-                if active_provider_count > 1 {
-                    diagnose::log(format!("Antigravity usage poll failed: {error:?}"));
-                }
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if data.claude_code.is_none() && data.codex.is_none() && data.antigravity.is_none() {
-        Err(first_error.unwrap_or(PollError::RequestFailed))
-    } else {
-        Ok(data)
-    }
-}
-
-fn poll_claude_code(allow_model_calls: bool) -> Result<UsageData, PollError> {
+fn poll_claude_code(allow_model_calls: impl Fn() -> bool) -> Result<UsageData, PollError> {
     let creds = match read_first_credentials() {
         Some(c) => c,
         None => {
@@ -285,8 +251,11 @@ fn poll_claude_code(allow_model_calls: bool) -> Result<UsageData, PollError> {
 
     let creds = refresh_or_fallback(
         creds,
-        allow_model_calls,
+        allow_model_calls(),
         |source| {
+            if !allow_model_calls() {
+                return None;
+            }
             cli_refresh_token(source);
             read_credentials_from_source(source)
         },
@@ -295,12 +264,12 @@ fn poll_claude_code(allow_model_calls: bool) -> Result<UsageData, PollError> {
 
     fetch_usage_with_fallback(
         try_usage_endpoint(&creds.access_token),
-        allow_model_calls,
-        || fetch_usage_via_messages(&creds.access_token),
+        allow_model_calls(),
+        || fetch_usage_via_messages(&creds.access_token, allow_model_calls),
     )
 }
 
-fn poll_codex(allow_model_calls: bool) -> Result<UsageData, PollError> {
+fn poll_codex(allow_model_calls: impl Fn() -> bool) -> Result<UsageData, PollError> {
     let creds = match read_codex_credentials() {
         Some(creds) => creds,
         None => {
@@ -311,7 +280,7 @@ fn poll_codex(allow_model_calls: bool) -> Result<UsageData, PollError> {
 
     retry_codex_auth(
         fetch_codex_usage(&creds.access_token, creds.account_id.as_deref()),
-        allow_model_calls,
+        allow_model_calls(),
         || {
             cli_refresh_codex_token();
             let refreshed = read_codex_credentials().ok_or(PollError::TokenExpired)?;
@@ -637,6 +606,11 @@ pub fn credential_watch_snapshot(mode: CredentialWatchMode) -> CredentialWatchSn
             .map(|creds| vec![creds.source])
             .unwrap_or_else(all_known_credential_sources),
         CredentialWatchMode::AllSources => all_known_credential_sources(),
+        CredentialWatchMode::Codex => {
+            return codex_auth_path()
+                .map(|p| vec![windows_credential_watch_signature(&p)])
+                .unwrap_or_default()
+        }
         CredentialWatchMode::Antigravity => unreachable!(),
     };
 
@@ -691,7 +665,7 @@ fn windows_credential_watch_signature(path: &PathBuf) -> String {
                 .modified()
                 .ok()
                 .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-                .map(|value| value.as_secs())
+                .map(|value| value.as_nanos())
                 .unwrap_or(0);
             format!("{key}|present|{}|{modified}", metadata.len())
         }
@@ -792,11 +766,17 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
     .available())
 }
 
-fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
+fn fetch_usage_via_messages(
+    token: &str,
+    allow_model_calls: impl Fn() -> bool,
+) -> Result<UsageData, PollError> {
     let agent = build_agent()?;
     let mut last_error = PollError::RequestFailed;
 
     for model in MODEL_FALLBACK_CHAIN {
+        if !allow_model_calls() {
+            return Err(last_error);
+        }
         let body = serde_json::json!({
             "model": model,
             "max_tokens": 1,
@@ -900,7 +880,7 @@ fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData,
         }
     };
 
-    codex_usage_from_response(response).ok_or(PollError::RequestFailed)
+    codex_usage_from_response(response).ok_or(PollError::NoWindows)
 }
 
 fn codex_usage_from_response(response: CodexUsageResponse) -> Option<UsageData> {
@@ -973,6 +953,7 @@ fn fetch_antigravity_usage(token: &str) -> Result<UsageData, PollError> {
         match fetch_antigravity_usage_from_endpoint(base_url, token) {
             Ok(data) => return Ok(data),
             Err(PollError::AuthRequired) => auth_error = true,
+            Err(PollError::RateLimited) => return Err(PollError::RateLimited),
             Err(error) => last_error = error,
         }
     }
@@ -992,7 +973,7 @@ fn fetch_antigravity_usage_from_endpoint(
     if let Some(project) = project.as_deref() {
         match fetch_antigravity_quota_summary(base_url, token, project) {
             Ok(data) => return Ok(data),
-            Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
+            Err(e @ (PollError::AuthRequired | PollError::RateLimited)) => return Err(e),
             Err(error) => diagnose::log(format!(
                 "Antigravity retrieveUserQuotaSummary failed, falling back to model quota: {error:?}"
             )),
@@ -1311,11 +1292,17 @@ fn read_credentials_from_source(source: &CredentialSource) -> Option<Credentials
 }
 
 fn codex_auth_path() -> Option<PathBuf> {
-    if let Some(codex_home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
-        return Some(codex_home.join("auth.json"));
-    }
+    codex_auth_path_from(
+        std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        dirs::home_dir(),
+    )
+}
 
-    Some(dirs::home_dir()?.join(".codex").join("auth.json"))
+fn codex_auth_path_from(config: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let directory = config
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| home.map(|dir| dir.join(".codex")))?;
+    Some(directory.join("auth.json"))
 }
 
 fn read_codex_credentials() -> Option<CodexTokenData> {
@@ -1585,6 +1572,14 @@ fn parse_datetime_to_unix(s: &str, _fmt: &str) -> Result<u64, ()> {
     let min: u64 = time_parts[1].parse().map_err(|_| ())?;
     let sec: u64 = time_parts[2].parse().map_err(|_| ())?;
 
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour >= 24
+        || min >= 60
+        || sec >= 60
+    {
+        return Err(());
+    }
     // Days from year (using a simplified calculation for dates after 1970)
     let mut days: u64 = 0;
     for y in 1970..year {
@@ -1592,6 +1587,10 @@ fn parse_datetime_to_unix(s: &str, _fmt: &str) -> Result<u64, ()> {
     }
 
     let month_days = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let max_day = month_days[month as usize] + u64::from(month == 2 && is_leap(year));
+    if !(1..=max_day).contains(&day) {
+        return Err(());
+    }
     for m in 1..month {
         days += month_days[m as usize];
         if m == 2 && is_leap(year) {
@@ -1722,19 +1721,6 @@ fn time_until_display_change_from_secs(total_secs: u64) -> Duration {
     };
 
     Duration::from_secs(total_secs.saturating_sub(current_bucket_start) + 1)
-}
-
-/// Returns true if either section has reached "now" (reset time has passed).
-pub fn is_past_reset(data: &UsageData) -> bool {
-    let now = SystemTime::now();
-    let past = |s: &UsageSection| matches!(s.resets_at, Some(t) if now.duration_since(t).is_ok());
-    past(&data.session) || past(&data.weekly)
-}
-
-pub fn app_is_past_reset(data: &AppUsageData) -> bool {
-    data.claude_code.as_ref().is_some_and(is_past_reset)
-        || data.codex.as_ref().is_some_and(is_past_reset)
-        || data.antigravity.as_ref().is_some_and(is_past_reset)
 }
 
 #[cfg(test)]
@@ -1956,66 +1942,60 @@ mod tests {
     }
 
     #[test]
-    fn claude_failure_does_not_block_codex_when_both_are_enabled() {
-        let data = poll_with(
-            true,
-            true,
-            false,
-            || Err(PollError::AuthRequired),
-            || Ok(usage_with_session_percent(42.0)),
-            || unreachable!("antigravity is disabled"),
-        )
-        .expect("codex data should keep the poll successful");
-
-        assert!(data.claude_code.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, Some(42.0));
+    fn malformed_reset_dates_leave_the_percentage_available() {
+        for invalid in [
+            "2026-13-01T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+        ] {
+            assert_eq!(parse_iso8601(Some(invalid)), None);
+        }
+        assert!(parse_iso8601(Some("2028-02-29T11:17:13Z")).is_some());
     }
 
     #[test]
-    fn codex_failure_does_not_block_claude_when_both_are_enabled() {
-        let data = poll_with(
-            true,
-            true,
-            false,
-            || Ok(usage_with_session_percent(64.0)),
-            || Err(PollError::RequestFailed),
-            || unreachable!("antigravity is disabled"),
-        )
-        .expect("claude data should keep the poll successful");
-
-        assert_eq!(data.claude_code.unwrap().session.percentage, Some(64.0));
-        assert!(data.codex.is_none());
+    fn local_watch_notices_credential_creation_and_removal_without_reading_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "usage-watch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = codex_auth_path_from(Some(dir.clone()), None).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let missing = windows_credential_watch_signature(&path);
+        std::fs::write(&path, b"{}").unwrap();
+        let present = windows_credential_watch_signature(&path);
+        assert_ne!(missing, present);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(windows_credential_watch_signature(&path), missing);
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
-    fn returns_first_error_when_no_enabled_provider_succeeds() {
-        let error = poll_with(
-            true,
-            true,
-            true,
-            || Err(PollError::AuthRequired),
-            || Err(PollError::RequestFailed),
-            || Err(PollError::NoCredentials),
-        )
-        .expect_err("all-provider failure should return an error");
-
-        assert_eq!(error, PollError::AuthRequired);
-    }
-
-    #[test]
-    fn antigravity_failure_does_not_block_codex_when_both_are_enabled() {
-        let data = poll_with(
-            false,
-            true,
-            true,
-            || unreachable!("claude code is disabled"),
-            || Ok(usage_with_session_percent(42.0)),
-            || Err(PollError::NoCredentials),
-        )
-        .expect("codex data should keep the poll successful");
-
-        assert!(data.antigravity.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, Some(42.0));
+    fn codex_watch_uses_the_login_path_with_or_without_codex_home() {
+        assert_eq!(
+            codex_auth_path_from(Some(PathBuf::from(r"D:\custom")), None),
+            Some(PathBuf::from(r"D:\custom\auth.json"))
+        );
+        assert_eq!(
+            codex_auth_path_from(Some(PathBuf::new()), Some(PathBuf::from(r"C:\Users\demo"))),
+            Some(PathBuf::from(r"C:\Users\demo\.codex\auth.json"))
+        );
+        for err in [
+            PollError::NoCredentials,
+            PollError::AuthRequired,
+            PollError::TokenExpired,
+        ] {
+            assert_eq!(Provider::Codex.watch(err), Some(CredentialWatchMode::Codex));
+            assert_eq!(
+                Provider::Antigravity.watch(err),
+                Some(CredentialWatchMode::Antigravity)
+            );
+        }
     }
 
     #[test]

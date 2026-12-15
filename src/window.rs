@@ -30,11 +30,11 @@ use crate::diagnose;
 use crate::localization::{self, LanguageId, Strings};
 use crate::models::AppUsageData;
 use crate::native_interop::{
-    self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_RESET_POLL, TIMER_UPDATE_CHECK, WM_APP_TRAY,
-    WM_APP_USAGE_UPDATED,
+    self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_UPDATE_CHECK, WM_APP_TRAY, WM_APP_USAGE_UPDATED,
 };
 use crate::pace;
-use crate::poller;
+use crate::poller::{self, Provider};
+use crate::polling::{self, Clock, Trigger};
 use crate::theme;
 use crate::tray_icon;
 use crate::updater::{self, InstallChannel, ReleaseDescriptor, UpdateCheckResult};
@@ -91,12 +91,7 @@ struct AppState {
 
     poll_interval_ms: u32,
     allow_model_calls: bool,
-    retry_count: u32,
-    force_notify_auth_error: bool,
-    auth_error_paused_polling: bool,
-    auth_watch_mode: poller::CredentialWatchMode,
-    auth_watch_snapshot: poller::CredentialWatchSnapshot,
-    last_poll_ok: bool,
+    polling: polling::Controller,
     update_status: UpdateStatus,
     last_update_check_unix: Option<u64>,
 
@@ -119,8 +114,6 @@ enum UpdateStatus {
     UpToDate,
     Available(ReleaseDescriptor),
 }
-
-const RETRY_BASE_MS: u32 = 30_000; // 30 seconds
 
 const POLL_1_MIN: u32 = 60_000;
 const POLL_5_MIN: u32 = 300_000;
@@ -776,7 +769,7 @@ fn append_quota_alert(
 fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
     let state = lock_state();
     match state.as_ref() {
-        Some(s) if s.last_poll_ok => {
+        Some(s) if s.data.is_some() => {
             let mut services = Vec::new();
             let strings = s.language.strings();
             if s.show_claude_code {
@@ -1053,16 +1046,20 @@ fn schedule_auto_update_check(hwnd: HWND) {
 }
 
 fn refresh_usage_texts(state: &mut AppState) {
-    if !state.last_poll_ok {
-        return;
-    }
-
     let strings = state.language.strings();
     let show_remaining = state.language == LanguageId::SimplifiedChinese;
     let Some(data) = state.data.as_ref() else {
         return;
     };
 
+    let error_label = |provider| {
+        state
+            .polling
+            .error(provider)
+            .map(|error| poll_error_display_label(error, state.language))
+            .unwrap_or("--")
+            .to_string()
+    };
     if let Some(claude_code) = data.claude_code.as_ref() {
         state.session_text = poller::format_line(
             &claude_code.session,
@@ -1077,8 +1074,8 @@ fn refresh_usage_texts(state: &mut AppState) {
             poller::UsageWindowKind::Weekly,
         );
     } else if state.show_claude_code {
-        state.session_text = "!".to_string();
-        state.weekly_text = "!".to_string();
+        state.session_text = error_label(Provider::Claude);
+        state.weekly_text = state.session_text.clone();
     }
 
     if data.codex.is_some() {
@@ -1096,8 +1093,8 @@ fn refresh_usage_texts(state: &mut AppState) {
             poller::UsageWindowKind::Weekly,
         );
     } else if state.show_codex {
-        state.codex_session_text = "!".to_string();
-        state.codex_weekly_text = "!".to_string();
+        state.codex_session_text = error_label(Provider::Codex);
+        state.codex_weekly_text = state.codex_session_text.clone();
     }
 
     if let Some(antigravity) = data.antigravity.as_ref() {
@@ -1114,8 +1111,8 @@ fn refresh_usage_texts(state: &mut AppState) {
             poller::UsageWindowKind::Weekly,
         );
     } else if state.show_antigravity {
-        state.antigravity_session_text = "!".to_string();
-        state.antigravity_weekly_text = "!".to_string();
+        state.antigravity_session_text = error_label(Provider::Antigravity);
+        state.antigravity_weekly_text = state.antigravity_session_text.clone();
     }
 }
 
@@ -1127,11 +1124,20 @@ fn set_window_title(hwnd: HWND, strings: Strings) {
 }
 
 impl AppState {
+    fn poll_config(&self) -> polling::Config {
+        polling::Config {
+            enabled: [
+                self.show_claude_code,
+                self.show_codex,
+                self.show_antigravity,
+            ],
+            interval: Duration::from_millis(self.poll_interval_ms.max(POLL_1_MIN) as u64),
+            allow_model_calls: self.allow_model_calls,
+        }
+    }
+
     fn codex_snapshot(&self, now: SystemTime) -> pace::Snapshot {
-        if self.show_codex
-            && self.last_poll_ok
-            && self.data.as_ref().is_some_and(|data| data.codex.is_some())
-        {
+        if self.show_codex && self.data.as_ref().is_some_and(|data| data.codex.is_some()) {
             self.pace_snapshot.at(now, self.poll_interval_ms)
         } else {
             pace::Snapshot::default()
@@ -1896,12 +1902,7 @@ pub fn run() {
                 pace_snapshot: pace::Snapshot::default(),
                 poll_interval_ms: settings.poll_interval_ms,
                 allow_model_calls: settings.allow_model_calls,
-                retry_count: 0,
-                force_notify_auth_error: false,
-                auth_error_paused_polling: false,
-                auth_watch_mode: poller::CredentialWatchMode::ActiveSource,
-                auth_watch_snapshot: Vec::new(),
-                last_poll_ok: false,
+                polling: polling::Controller::default(),
                 update_status: UpdateStatus::Idle,
                 last_update_check_unix: settings.last_update_check_unix,
                 taskbar_index: settings.taskbar_index,
@@ -1954,16 +1955,6 @@ pub fn run() {
         // Initial render via UpdateLayeredWindow (for embedded) or InvalidateRect (fallback)
         render_layered();
 
-        // Poll timer: 15 minutes
-        let initial_poll_ms = {
-            let state = lock_state();
-            state
-                .as_ref()
-                .map(|s| s.poll_interval_ms)
-                .unwrap_or(POLL_15_MIN)
-        };
-        SetTimer(hwnd, TIMER_POLL, initial_poll_ms, None);
-
         // Watch for explorer.exe restarts so we can re-embed and re-add the tray
         // icon (the shell discards tray registrations when it restarts). This
         // runs on a dedicated thread, NOT a window timer: once explorer destroys
@@ -1971,12 +1962,7 @@ pub fn run() {
         // (WM_TIMER included), so a timer would never fire again.
         spawn_taskbar_watchdog();
 
-        // Initial poll
-        let send_hwnd = SendHwnd::from_hwnd(hwnd);
-        std::thread::spawn(move || {
-            diagnose::log("initial poll thread started");
-            do_poll(send_hwnd);
-        });
+        request_poll(hwnd, Trigger::Startup);
 
         schedule_auto_update_check(hwnd);
         let should_check_updates = {
@@ -2570,6 +2556,7 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
                 "5XX"
             }
         }
+        poller::PollError::NoWindows => "--",
         poller::PollError::RequestFailed => {
             if language == LanguageId::SimplifiedChinese {
                 "错误"
@@ -2580,278 +2567,155 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
     }
 }
 
-fn do_poll(send_hwnd: SendHwnd) {
-    let hwnd = send_hwnd.to_hwnd();
-    let (show_claude_code, show_codex, show_antigravity, allow_model_calls) = {
+fn arm_poll_timer(hwnd: HWND) {
+    let delay = {
         let state = lock_state();
-        let Some(s) = state.as_ref() else { return };
-        (
-            s.show_claude_code,
-            s.show_codex,
-            s.show_antigravity,
-            s.allow_model_calls,
-        )
+        state
+            .as_ref()
+            .and_then(|s| s.polling.next_delay(s.poll_config(), Clock::now()))
     };
-
-    match poller::poll(
-        show_claude_code,
-        show_codex,
-        show_antigravity,
-        allow_model_calls,
-    ) {
-        Ok(mut data) => {
-            let mut history_bytes = None;
-            let mut state = lock_state();
-            let mut quota_alerts = Vec::new();
-            if let Some(s) = state.as_mut() {
-                if let Some(claude_code) = data.claude_code.as_ref() {
-                    s.session_percent = claude_code.session.percentage;
-                    s.weekly_percent = claude_code.weekly.percentage;
-                } else if s.show_claude_code {
-                    s.session_percent = None;
-                    s.weekly_percent = None;
-                }
-                if let Some(codex) = data.codex.as_mut() {
-                    (s.pace_snapshot, history_bytes) = s.pace_history.observe(codex);
-                }
-                if let Some(antigravity) = data.antigravity.as_ref() {
-                    s.antigravity_session_percent = antigravity.session.percentage;
-                    s.antigravity_weekly_percent = antigravity.weekly.percentage;
-                } else if s.show_antigravity {
-                    s.antigravity_session_percent = None;
-                    s.antigravity_weekly_percent = None;
-                }
-                // Stop fast-poll if reset data is now fresh
-                if !poller::app_is_past_reset(&data) {
-                    unsafe {
-                        let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-                    }
-                }
-
-                quota_alerts = collect_low_quota_alerts(s, &data);
-                s.data = Some(data);
-                s.last_poll_ok = true;
-                refresh_usage_texts(s);
-
-                // Recovered from errors — restore normal poll interval
-                if s.retry_count > 0 {
-                    s.retry_count = 0;
-                    let interval = s.poll_interval_ms;
-                    unsafe {
-                        SetTimer(hwnd, TIMER_POLL, interval, None);
-                    }
-                }
-                s.force_notify_auth_error = false;
-                s.auth_error_paused_polling = false;
-                s.auth_watch_mode = poller::CredentialWatchMode::ActiveSource;
-                s.auth_watch_snapshot.clear();
-            }
-            drop(state);
-            if let Some(bytes) = history_bytes {
-                pace::History::save(&bytes);
-            }
-
-            for alert in &quota_alerts {
-                tray_icon::notify_balloon(hwnd, alert.kind, &alert.title, &alert.message);
-                diagnose::log(format!(
-                    "low quota alert emitted title={} message={}",
-                    alert.title, alert.message
-                ));
-            }
-            if !quota_alerts.is_empty() {
-                save_state_settings();
-            }
-
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
-            }
-        }
-        Err(e) => {
-            let auth_watch = match e {
-                poller::PollError::AuthRequired | poller::PollError::TokenExpired
-                    if show_antigravity && !show_claude_code && !show_codex =>
-                {
-                    Some((
-                        poller::CredentialWatchMode::Antigravity,
-                        poller::credential_watch_snapshot(poller::CredentialWatchMode::Antigravity),
-                    ))
-                }
-                poller::PollError::AuthRequired | poller::PollError::TokenExpired => Some((
-                    poller::CredentialWatchMode::ActiveSource,
-                    poller::credential_watch_snapshot(poller::CredentialWatchMode::ActiveSource),
-                )),
-                poller::PollError::NoCredentials => Some((
-                    poller::CredentialWatchMode::AllSources,
-                    poller::credential_watch_snapshot(poller::CredentialWatchMode::AllSources),
-                )),
-                poller::PollError::NetworkUnavailable
-                | poller::PollError::RateLimited
-                | poller::PollError::ServerError
-                | poller::PollError::RequestFailed => None,
-            };
-            // Distinguish auth-required errors from transient errors.
-            let notify_auth_error = {
-                let mut state = lock_state();
-                let mut should_notify = false;
-                if let Some(s) = state.as_mut() {
-                    s.last_poll_ok = false;
-                    match auth_watch {
-                        Some((watch_mode, watch_snapshot)) => {
-                            // Only show the balloon on the first failure so it doesn't spam.
-                            if s.retry_count == 0 || s.force_notify_auth_error {
-                                should_notify = true;
-                            }
-                            s.force_notify_auth_error = false;
-                            s.auth_error_paused_polling = true;
-                            s.auth_watch_mode = watch_mode;
-                            s.auth_watch_snapshot = watch_snapshot;
-                            s.session_text = "!".to_string();
-                            s.weekly_text = "!".to_string();
-                            s.codex_session_text = "!".to_string();
-                            s.codex_weekly_text = "!".to_string();
-                            s.antigravity_session_text = "!".to_string();
-                            s.antigravity_weekly_text = "!".to_string();
-                            s.retry_count = s.retry_count.saturating_add(1);
-                            unsafe {
-                                let _ = KillTimer(hwnd, TIMER_POLL);
-                                let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-                                let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
-                                SetTimer(hwnd, TIMER_POLL, s.poll_interval_ms, None);
-                            }
-                        }
-                        _ => {
-                            // Transient network, rate-limit, server, or response errors: exponential backoff.
-                            s.force_notify_auth_error = false;
-                            s.auth_error_paused_polling = false;
-                            s.auth_watch_mode = poller::CredentialWatchMode::ActiveSource;
-                            s.auth_watch_snapshot.clear();
-                            let label = poll_error_display_label(e, s.language).to_string();
-                            s.session_text = label.clone();
-                            s.weekly_text = label.clone();
-                            s.codex_session_text = label.clone();
-                            s.codex_weekly_text = label.clone();
-                            s.antigravity_session_text = label.clone();
-                            s.antigravity_weekly_text = label;
-                            s.retry_count = s.retry_count.saturating_add(1);
-                            let backoff = RETRY_BASE_MS.saturating_mul(
-                                1u32.checked_shl(s.retry_count - 1).unwrap_or(u32::MAX),
-                            );
-                            let retry_ms = backoff.min(s.poll_interval_ms);
-                            diagnose::log(format!(
-                                "usage poll failed category={} retry={} retry_ms={retry_ms}",
-                                e.category(),
-                                s.retry_count
-                            ));
-                            unsafe {
-                                let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-                                SetTimer(hwnd, TIMER_POLL, retry_ms, None);
-                            }
-                        }
-                    }
-                }
-                should_notify
-            };
-
-            if notify_auth_error {
-                let balloon = {
-                    let state = lock_state();
-                    state.as_ref().map(|s| {
-                        if s.show_claude_code {
-                            (
-                                s.language.strings(),
-                                tray_icon::TrayIconKind::Claude,
-                                s.language.strings().token_expired_title,
-                                s.language.strings().token_expired_body,
-                            )
-                        } else if s.show_codex {
-                            (
-                                s.language.strings(),
-                                tray_icon::TrayIconKind::Codex,
-                                s.language.strings().codex_token_expired_title,
-                                s.language.strings().codex_token_expired_body,
-                            )
-                        } else {
-                            (
-                                s.language.strings(),
-                                tray_icon::TrayIconKind::Antigravity,
-                                s.language.strings().antigravity_token_expired_title,
-                                s.language.strings().antigravity_token_expired_body,
-                            )
-                        }
-                    })
-                };
-                if let Some((_strings, kind, title, body)) = balloon {
-                    tray_icon::notify_balloon(hwnd, kind, title, body);
-                }
-            }
-
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
-            }
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_POLL);
+        if let Some(delay) = delay {
+            SetTimer(
+                hwnd,
+                TIMER_POLL,
+                delay.as_millis().clamp(50, u32::MAX as u128) as u32,
+                None,
+            );
         }
     }
 }
 
+fn request_poll(hwnd: HWND, trigger: Trigger) {
+    let batch = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else { return };
+        s.polling.begin(s.poll_config(), trigger, Clock::now())
+    };
+    arm_poll_timer(hwnd);
+    let Some(batch) = batch else { return };
+    let target = SendHwnd::from_hwnd(hwnd);
+    if let Err(error) = std::thread::Builder::new()
+        .name("usage-poll".into())
+        .spawn(move || {
+            let completed = batch.execute(|generation, config| {
+                lock_state()
+                    .as_ref()
+                    .is_some_and(|s| s.polling.current(generation) && config == s.poll_config())
+            });
+            let changed = accept_poll(target.to_hwnd(), completed);
+            if let Some(s) = lock_state().as_mut() {
+                s.polling.finish();
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    target.to_hwnd(),
+                    WM_APP_USAGE_UPDATED,
+                    WPARAM(changed as usize),
+                    LPARAM(0),
+                );
+            }
+        })
+    {
+        diagnose::log_error("unable to start usage poll", error);
+        if let Some(s) = lock_state().as_mut() {
+            s.polling.finish();
+        }
+        unsafe {
+            SetTimer(hwnd, TIMER_POLL, 30_000, None);
+        }
+    }
+}
+
+fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
+    let (bytes, alerts, auth_notifications) = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else {
+            return false;
+        };
+        let config = s.poll_config();
+        let mut data = s.data.unwrap_or_default();
+        let mut changes = s.polling.accept(completed, config, &mut data, Clock::now());
+        if !changes.changed {
+            return false;
+        }
+        let mut bytes = None;
+        if let Some(codex) = changes.fresh.codex.as_mut() {
+            (s.pace_snapshot, bytes) = s.pace_history.observe(codex);
+            data.codex = Some(*codex);
+        }
+        s.session_percent = data.claude_code.and_then(|u| u.session.percentage);
+        s.weekly_percent = data.claude_code.and_then(|u| u.weekly.percentage);
+        s.antigravity_session_percent = data.antigravity.and_then(|u| u.session.percentage);
+        s.antigravity_weekly_percent = data.antigravity.and_then(|u| u.weekly.percentage);
+        s.data = Some(data);
+        refresh_usage_texts(s);
+        let alerts = collect_low_quota_alerts(s, &changes.fresh);
+        let strings = s.language.strings();
+        let auth_notifications = changes
+            .notify
+            .into_iter()
+            .map(|provider| match provider {
+                Provider::Claude => (
+                    tray_icon::TrayIconKind::Claude,
+                    strings.token_expired_title,
+                    strings.token_expired_body,
+                ),
+                Provider::Codex => (
+                    tray_icon::TrayIconKind::Codex,
+                    strings.codex_token_expired_title,
+                    strings.codex_token_expired_body,
+                ),
+                Provider::Antigravity => (
+                    tray_icon::TrayIconKind::Antigravity,
+                    strings.antigravity_token_expired_title,
+                    strings.antigravity_token_expired_body,
+                ),
+            })
+            .collect::<Vec<_>>();
+        (bytes, alerts, auth_notifications)
+    };
+    if let Some(bytes) = bytes {
+        pace::History::save(&bytes);
+    }
+    if !alerts.is_empty() {
+        save_state_settings();
+    }
+    for alert in alerts {
+        tray_icon::notify_balloon(hwnd, alert.kind, &alert.title, &alert.message);
+    }
+    for (kind, title, body) in auth_notifications {
+        tray_icon::notify_balloon(hwnd, kind, title, body);
+    }
+    true
+}
+
 fn schedule_countdown_timer() {
     let state = lock_state();
-    let s = match state.as_ref() {
-        Some(s) => s,
-        None => return,
-    };
-
+    let Some(s) = state.as_ref() else { return };
     let hwnd = s.hwnd.to_hwnd();
-    if !s.last_poll_ok {
-        unsafe {
-            let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
-            let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-        }
-        return;
-    }
-
-    let data = match &s.data {
-        Some(d) => d,
-        None => return,
-    };
-
-    // If a reset time has passed, poll every 5s to pick up fresh data
-    if poller::app_is_past_reset(data) {
-        unsafe {
-            SetTimer(hwnd, TIMER_RESET_POLL, 5_000, None);
-        }
-    }
-
-    let delays = [
-        data.claude_code
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.claude_code
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-        data.codex
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.codex
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-        data.antigravity
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.antigravity
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-    ];
+    let data = s.data.unwrap_or_default();
+    let delays = [data.claude_code, data.codex, data.antigravity]
+        .into_iter()
+        .flatten()
+        .flat_map(|usage| [usage.session, usage.weekly])
+        .filter_map(|section| poller::time_until_display_change(section.resets_at));
     let stale = s
         .pace_snapshot
         .until_stale(SystemTime::now(), s.poll_interval_ms);
-    let min_delay = delays.into_iter().flatten().chain(stale).min();
-
-    let ms = min_delay
-        .unwrap_or(Duration::from_secs(60))
-        .as_millis()
-        .max(1000) as u32;
-
+    let next = delays.chain(stale).min();
+    drop(state);
     unsafe {
-        SetTimer(hwnd, TIMER_COUNTDOWN, ms, None);
+        let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
+        if let Some(delay) = next {
+            SetTimer(
+                hwnd,
+                TIMER_COUNTDOWN,
+                delay.as_millis().max(1000) as u32,
+                None,
+            );
+        }
     }
 }
 
@@ -2887,11 +2751,6 @@ fn update_display() {
         Some(s) => s,
         None => return,
     };
-
-    // Don't overwrite error text with stale cached data
-    if !s.last_poll_ok {
-        return;
-    }
 
     refresh_usage_texts(s);
 }
@@ -3151,6 +3010,9 @@ unsafe extern "system" fn wnd_proc(
                 "power message WM_POWERBROADCAST wparam={:?}",
                 wparam.0
             ));
+            update_display();
+            arm_poll_timer(hwnd);
+            schedule_countdown_timer();
             position_at_taskbar();
             render_layered();
             LRESULT(1)
@@ -3158,64 +3020,11 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             let timer_id = wparam.0;
             match timer_id {
-                TIMER_POLL => {
-                    let auth_watch = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| {
-                            (
-                                s.auth_error_paused_polling,
-                                s.auth_watch_mode,
-                                s.auth_watch_snapshot.clone(),
-                            )
-                        })
-                    };
-                    match auth_watch {
-                        Some((true, watch_mode, previous_snapshot)) => {
-                            let current_snapshot = poller::credential_watch_snapshot(watch_mode);
-                            if current_snapshot != previous_snapshot {
-                                let mut state = lock_state();
-                                if let Some(s) = state.as_mut() {
-                                    if s.auth_error_paused_polling
-                                        && s.auth_watch_mode == watch_mode
-                                    {
-                                        s.auth_watch_snapshot = current_snapshot;
-                                    }
-                                }
-                                drop(state);
-                                let sh = SendHwnd::from_hwnd(hwnd);
-                                std::thread::spawn(move || {
-                                    do_poll(sh);
-                                });
-                            }
-                        }
-                        Some((false, _, _)) => {
-                            let sh = SendHwnd::from_hwnd(hwnd);
-                            std::thread::spawn(move || {
-                                do_poll(sh);
-                            });
-                        }
-                        None => {}
-                    }
-                }
+                TIMER_POLL => request_poll(hwnd, Trigger::Timer),
                 TIMER_COUNTDOWN => {
                     update_display();
                     render_layered();
                     schedule_countdown_timer();
-                }
-                TIMER_RESET_POLL => {
-                    let should_poll = {
-                        let state = lock_state();
-                        state
-                            .as_ref()
-                            .map(|s| !s.auth_error_paused_polling)
-                            .unwrap_or(false)
-                    };
-                    if should_poll {
-                        let sh = SendHwnd::from_hwnd(hwnd);
-                        std::thread::spawn(move || {
-                            do_poll(sh);
-                        });
-                    }
                 }
                 TIMER_UPDATE_CHECK => {
                     begin_update_check(hwnd, false);
@@ -3225,6 +3034,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_USAGE_UPDATED => {
+            arm_poll_timer(hwnd);
+            if wparam.0 == 0 {
+                return LRESULT(0);
+            }
             check_theme_change();
             check_language_change();
             render_layered();
@@ -3420,23 +3233,7 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 as u16;
             match id {
-                1 => {
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            s.session_text = "...".to_string();
-                            s.weekly_text = "...".to_string();
-                            s.codex_session_text = "...".to_string();
-                            s.codex_weekly_text = "...".to_string();
-                            s.force_notify_auth_error = true;
-                        }
-                    }
-                    render_layered();
-                    let sh = SendHwnd::from_hwnd(hwnd);
-                    std::thread::spawn(move || {
-                        do_poll(sh);
-                    });
-                }
+                1 => request_poll(hwnd, Trigger::Manual),
                 IDM_PACE_DETAILS => {
                     let (title, message) = pace_details();
                     show_info_message(hwnd, &title, &message);
@@ -3525,6 +3322,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(s) = lock_state().as_mut() {
                         s.allow_model_calls = !s.allow_model_calls;
                     }
+                    request_poll(hwnd, Trigger::Settings);
                     save_state_settings();
                 }
                 IDM_START_WITH_WINDOWS => {
@@ -3544,9 +3342,9 @@ unsafe extern "system" fn wnd_proc(
                             s.poll_interval_ms = new_interval;
                         }
                     }
+                    request_poll(hwnd, Trigger::Settings);
                     save_state_settings();
-                    // Reset the poll timer with the new interval
-                    SetTimer(hwnd, TIMER_POLL, new_interval, None);
+                    schedule_countdown_timer();
                 }
                 IDM_SHOW_SESSION_WINDOW | IDM_SHOW_WEEKLY_WINDOW => {
                     {
@@ -3585,7 +3383,7 @@ unsafe extern "system" fn wnd_proc(
                             if threshold == 0 {
                                 s.notified_quota_windows.clear();
                                 Vec::new()
-                            } else if let Some(data) = s.data.clone() {
+                            } else if let Some(data) = s.data {
                                 collect_low_quota_alerts(s, &data)
                             } else {
                                 Vec::new()
@@ -3625,22 +3423,25 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 _ => {}
                             }
-                            s.session_text = "...".to_string();
-                            s.weekly_text = "...".to_string();
-                            s.codex_session_text = "...".to_string();
-                            s.codex_weekly_text = "...".to_string();
-                            s.antigravity_session_text = "...".to_string();
-                            s.antigravity_weekly_text = "...".to_string();
+                            if let Some(data) = s.data.as_mut() {
+                                if !s.show_claude_code {
+                                    data.claude_code = None;
+                                }
+                                if !s.show_codex {
+                                    data.codex = None;
+                                }
+                                if !s.show_antigravity {
+                                    data.antigravity = None;
+                                }
+                            }
+                            refresh_usage_texts(s);
                         }
                     }
+                    request_poll(hwnd, Trigger::Settings);
                     save_state_settings();
                     position_at_taskbar();
                     render_layered();
                     sync_tray_icons(hwnd);
-                    let sh = SendHwnd::from_hwnd(hwnd);
-                    std::thread::spawn(move || {
-                        do_poll(sh);
-                    });
                 }
                 IDM_LANG_SYSTEM
                 | IDM_LANG_ENGLISH
