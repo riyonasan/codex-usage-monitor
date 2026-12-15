@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::diagnose;
 use crate::localization::{self, LanguageId, Strings};
-use crate::models::{AppUsageData, CodexAccount};
+use crate::models::{AppUsageData, CodexAccount, UsageWindowKind};
 use crate::native_interop::{
     self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_UPDATE_CHECK, WM_APP_TRAY, WM_APP_USAGE_UPDATED,
 };
@@ -666,6 +666,9 @@ fn update_codex_alert_scope(
 
 fn collect_low_quota_alerts(state: &mut AppState, data: &AppUsageData) -> Vec<QuotaAlert> {
     let threshold = state.alert_threshold_percent;
+    if threshold == 0 && state.notified_quota_windows.is_empty() {
+        return Vec::new();
+    }
     let strings = state.language.strings();
     let mut alerts = Vec::new();
     if state.show_claude_code {
@@ -736,9 +739,10 @@ fn append_provider_alerts(
         kind,
         provider_key,
         provider_label,
-        "session",
+        UsageWindowKind::Session,
         strings.session_window,
         &usage.session,
+        usage.observed_at,
         SystemTime::now(),
     );
     append_quota_alert(
@@ -749,41 +753,84 @@ fn append_provider_alerts(
         kind,
         provider_key,
         provider_label,
-        "weekly",
+        UsageWindowKind::Weekly,
         strings.weekly_window,
         &usage.weekly,
+        usage.observed_at,
         SystemTime::now(),
     );
 }
 
-// All thresholds for one provider/window share one reset cycle. A missing
-// reset can be filled in later, including when the threshold has changed.
-fn alert_cycle(
+// Keep the observation time with each undated notification. A deadline
+// received after sleep can belong to a different cycle even when the
+// balance stayed low. Promote only thresholds still in the current window.
+fn record_quota_alert(
     notified: &mut BTreeSet<String>,
     prefix: &str,
     deadline: Option<u64>,
-    now: SystemTime,
-) -> String {
+    observed: u64,
+    period: u64,
+    trigger: Option<u8>,
+) -> bool {
     let current = deadline.or_else(|| {
-        let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
         notified.iter().find_map(|key| {
             let (reset, _) = key.strip_prefix(prefix)?.split_once(':')?;
-            reset.parse::<u64>().ok().filter(|&t| t > now)
+            reset.parse::<u64>().ok().filter(|&t| t > observed)
         })
     });
-    let Some(reset) = current else {
-        let cycle = format!("{prefix}unknown:");
-        notified.retain(|k| !k.starts_with(prefix) || k.starts_with(&cycle));
-        return cycle;
-    };
-    let cycle = format!("{prefix}{reset}:");
-    for threshold in [10, 20, 30] {
-        if notified.remove(&format!("{prefix}unknown:{threshold}")) {
-            notified.insert(format!("{cycle}{threshold}"));
+    let mut pending = trigger;
+    let mut promoted = Vec::new();
+    notified.retain(|key| {
+        let Some(suffix) = key.strip_prefix(prefix) else {
+            return true;
+        };
+        let Some((stamp, threshold)) = suffix.split_once(':') else {
+            return false;
+        };
+        let Ok(threshold) = threshold.parse::<u8>() else {
+            return false;
+        };
+        let keep = if let Ok(reset) = stamp.parse::<u64>() {
+            if Some(reset) != current {
+                return false;
+            }
+            true
+        } else {
+            // Pre-migration "unknown" entries have no timestamp. Bind them
+            // on the first compatible reading rather than notifying twice.
+            let at = stamp
+                .strip_prefix("unknown@")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(observed);
+            if observed.saturating_sub(at) >= period
+                || current
+                    .is_some_and(|reset| reset.saturating_sub(at) > period + pace::RESET_JITTER)
+            {
+                return false;
+            }
+            if let Some(reset) = current {
+                promoted.push(format!("{prefix}{reset}:{threshold}"));
+                false
+            } else if stamp == "unknown" {
+                promoted.push(format!("{prefix}unknown@{at}:{threshold}"));
+                false
+            } else {
+                true
+            }
+        };
+        if pending == Some(threshold) {
+            pending = None;
         }
-    }
-    notified.retain(|k| !k.starts_with(prefix) || k.starts_with(&cycle));
-    cycle
+        keep
+    });
+    notified.extend(promoted);
+    let Some(threshold) = pending else {
+        return false;
+    };
+    let stamp = current
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| format!("unknown@{observed}"));
+    notified.insert(format!("{prefix}{stamp}:{threshold}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,9 +842,10 @@ fn append_quota_alert(
     kind: tray_icon::TrayIconKind,
     provider_key: &str,
     provider_label: &str,
-    window_key: &str,
+    window: UsageWindowKind,
     window_label: &str,
     section: &crate::models::UsageSection,
+    observed_at: SystemTime,
     now: SystemTime,
 ) {
     let Some(remaining) = section.remaining() else {
@@ -806,15 +854,35 @@ fn append_quota_alert(
     if section.resets_at.is_some_and(|deadline| deadline <= now) {
         return;
     }
+    let period = window.period() as u64;
+    let Ok(observed) = observed_at.duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    if now
+        .duration_since(observed_at)
+        .is_ok_and(|age| age.as_secs() >= period)
+    {
+        return;
+    }
+    let window_key = match window {
+        UsageWindowKind::Session => "session",
+        UsageWindowKind::Weekly => "weekly",
+    };
     let prefix = format!("{provider_key}:{window_key}:");
     let deadline = section
         .resets_at
         .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
         .map(|value| value.as_secs());
-    let cycle = alert_cycle(notified, &prefix, deadline, now);
-
     let remaining = remaining.round() as u8;
-    if threshold == 0 || remaining > threshold || !notified.insert(format!("{cycle}{threshold}")) {
+    let trigger = (threshold != 0 && remaining <= threshold).then_some(threshold);
+    if !record_quota_alert(
+        notified,
+        &prefix,
+        deadline,
+        observed.as_secs(),
+        period,
+        trigger,
+    ) {
         return;
     }
 
@@ -4581,9 +4649,10 @@ mod tests {
             tray_icon::TrayIconKind::Codex,
             "codex",
             "Codex",
-            "session",
+            UsageWindowKind::Session,
             "5h",
             &crate::models::UsageSection::default(),
+            UNIX_EPOCH,
             UNIX_EPOCH,
         );
         assert!(alerts.is_empty());
@@ -4864,9 +4933,10 @@ mod tests {
                 tray_icon::TrayIconKind::Codex,
                 "codex",
                 "Codex",
-                "session",
+                UsageWindowKind::Session,
                 "5h",
                 &crate::models::UsageSection::new(Some(100.), deadline),
+                now,
                 now,
             );
         }
@@ -4889,12 +4959,13 @@ mod tests {
             tray_icon::TrayIconKind::Codex,
             "codex",
             "Codex",
-            "session",
+            UsageWindowKind::Session,
             "5h",
             &crate::models::UsageSection::new(
                 Some(100. - remaining),
                 reset.map(|t| UNIX_EPOCH + Duration::from_secs(t)),
             ),
+            UNIX_EPOCH,
             UNIX_EPOCH,
         );
         !alerts.is_empty()
@@ -4992,6 +5063,66 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_deadline_cannot_suppress_alerts_after_sleep_into_a_new_cycle() {
+        let hour = 3600;
+        let mut notified = BTreeSet::new();
+        assert!(notify_session(&mut notified, 20, 18., None));
+        let saved = serde_json::to_vec(&notified).unwrap();
+        let mut notified = serde_json::from_slice(&saved).unwrap();
+        let at = UNIX_EPOCH + Duration::from_secs(6 * hour);
+        let mut alerts = Vec::new();
+        for _ in 0..2 {
+            append_quota_alert(
+                &mut alerts,
+                &mut notified,
+                20,
+                LanguageId::Japanese,
+                tray_icon::TrayIconKind::Codex,
+                "codex",
+                "Codex",
+                UsageWindowKind::Session,
+                "5h",
+                &crate::models::UsageSection::new(
+                    Some(85.),
+                    Some(UNIX_EPOCH + Duration::from_secs(8 * hour)),
+                ),
+                at,
+                at,
+            );
+        }
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            notified,
+            BTreeSet::from(["codex:session:28800:20".to_owned()])
+        );
+    }
+
+    #[test]
+    fn undated_thresholds_are_scoped_by_their_individual_observation_times() {
+        let hour = 3600;
+        let mut notified = BTreeSet::new();
+        let mut record = |level, at, deadline| {
+            record_quota_alert(
+                &mut notified,
+                "codex:session:",
+                deadline,
+                at,
+                5 * hour,
+                Some(level),
+            )
+        };
+        assert!(record(20, 0, None));
+        assert!(record(10, 3 * hour, None));
+        // Reset at hour 7 implies a cycle starting at hour 2.
+        assert!(record(20, 4 * hour, Some(7 * hour)));
+        assert!(!record(10, 4 * hour, Some(7 * hour)));
+        assert!(!record(20, 4 * hour, None));
+        assert!(record(20, 8 * hour, None));
+        assert!(!record(20, 12 * hour, None));
+        assert!(record(20, 13 * hour, None));
+    }
+
+    #[test]
     fn legacy_alerts_migrate_to_the_saved_threshold() {
         for reset in ["unknown", "5000"] {
             let settings = normalize_settings(SettingsFile {
@@ -5023,9 +5154,10 @@ mod tests {
             tray_icon::TrayIconKind::Codex,
             "codex",
             "Codex",
-            "session",
+            UsageWindowKind::Session,
             "5小时",
             &first,
+            UNIX_EPOCH,
             UNIX_EPOCH,
         );
         append_quota_alert(
@@ -5036,9 +5168,10 @@ mod tests {
             tray_icon::TrayIconKind::Codex,
             "codex",
             "Codex",
-            "session",
+            UsageWindowKind::Session,
             "5小时",
             &first,
+            UNIX_EPOCH,
             UNIX_EPOCH,
         );
         assert_eq!(alerts.len(), 1);
@@ -5056,9 +5189,10 @@ mod tests {
             tray_icon::TrayIconKind::Codex,
             "codex",
             "Codex",
-            "session",
+            UsageWindowKind::Session,
             "5小时",
             &next,
+            UNIX_EPOCH,
             UNIX_EPOCH,
         );
         assert_eq!(alerts.len(), 2);

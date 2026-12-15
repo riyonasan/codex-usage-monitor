@@ -19,7 +19,7 @@ pub const RESET_JITTER: u64 = 120;
 const EPSILON: f64 = 1e-9;
 
 impl Window {
-    fn period(self) -> i64 {
+    pub(crate) fn period(self) -> i64 {
         match self {
             Self::Session => 5 * HOUR,
             Self::Weekly => 7 * DAY,
