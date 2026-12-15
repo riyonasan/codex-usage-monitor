@@ -54,3 +54,9 @@ pub struct AppUsageData {
     pub codex: Option<UsageData>,
     pub antigravity: Option<UsageData>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageWindowKind {
+    Session,
+    Weekly,
+}

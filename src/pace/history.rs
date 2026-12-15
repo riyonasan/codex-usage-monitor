@@ -1,0 +1,379 @@
+use super::*;
+use crate::models::UsageData;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const RESET_DROP: f64 = 5.0;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct History {
+    // Keep the old top-level "samples" array readable in both directions.
+    #[serde(flatten)]
+    weekly: Series,
+    session: Series,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Series {
+    #[serde(deserialize_with = "read_samples")]
+    samples: Vec<Sample>,
+    level: Level,
+    easing_to: Option<Level>,
+}
+
+// A legacy row with a null deadline, or a malformed row, must not discard
+// the other valid observations in the file.
+fn read_samples<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Sample>, D::Error> {
+    Ok(Vec::<serde_json::Value>::deserialize(d)?
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
+impl History {
+    pub fn load() -> Self {
+        history_path()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|bytes| Self::decode(&bytes, SystemTime::now()))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn decode(bytes: &[u8], now: SystemTime) -> Option<Self> {
+        let mut history: Self = serde_json::from_slice(bytes).ok()?;
+        let now = seconds(now)?;
+        history.session.restore(Window::Session, now);
+        history.weekly.restore(Window::Weekly, now);
+        Some(history)
+    }
+
+    // Called once per successful poll, never from the paint or countdown path.
+    // Return a byte buffer so the worker can finish the disk I/O outside the UI lock.
+    pub fn observe(&mut self, usage: &mut UsageData) -> (Snapshot, Option<Vec<u8>>) {
+        let (session, changed_session) =
+            self.session
+                .observe(Window::Session, usage.session, usage.observed_at);
+        let (weekly, changed_weekly) =
+            self.weekly
+                .observe(Window::Weekly, usage.weekly, usage.observed_at);
+        usage.session = session.section;
+        usage.weekly = weekly.section;
+        let bytes = if changed_session || changed_weekly {
+            serde_json::to_vec(self).ok()
+        } else {
+            None
+        };
+        (Snapshot { session, weekly }, bytes)
+    }
+
+    pub fn save(bytes: &[u8]) {
+        if let Some(path) = history_path() {
+            if let Err(error) = replace_file(&path, bytes) {
+                crate::diagnose::log_error("unable to replace pace history", error);
+            }
+        }
+    }
+}
+
+impl Series {
+    fn restore(&mut self, window: Window, now: i64) {
+        let mut rows = std::mem::take(&mut self.samples);
+        rows.sort_by_key(|sample| sample.timestamp);
+        for sample in rows {
+            if sample.timestamp >= 0
+                && sample.timestamp <= now
+                && (0.0..=100.0).contains(&sample.used)
+                && sample.reset > sample.timestamp
+                && sample.reset - sample.timestamp <= window.period() + RESET_JITTER as i64
+                && time(sample.reset).is_some()
+            {
+                self.insert(window, sample);
+            }
+        }
+        if self.samples.is_empty() {
+            *self = Self::default();
+        }
+    }
+
+    fn observe(
+        &mut self,
+        window: Window,
+        section: UsageSection,
+        at: SystemTime,
+    ) -> (Assessment, bool) {
+        let Some(used) = section.percentage.filter(|v| (0.0..=100.0).contains(v)) else {
+            return (Assessment::default(), false);
+        };
+        let pending = |basis| {
+            (
+                Assessment {
+                    section,
+                    observed_at: Some(at),
+                    basis,
+                    ..Assessment::default()
+                },
+                false,
+            )
+        };
+        let Some(timestamp) = seconds(at) else {
+            return pending(Basis::ClockReversed);
+        };
+        let Some(reset) = section.resets_at.and_then(seconds) else {
+            return pending(Basis::UnknownReset);
+        };
+        if let Some(last) = self.samples.last() {
+            if timestamp <= last.timestamp
+                || (reset < last.reset - RESET_JITTER as i64 && last.reset > timestamp)
+            {
+                // Late response, duplicate evaluation or clock rollback: keep the
+                // accepted timestamp and level, without advancing the release counter.
+                let mut previous = assess(window, &self.samples, self.level == Level::Surplus);
+                previous.level = self.level;
+                previous.easing = self.easing_to.is_some();
+                return (previous, false);
+            }
+        }
+        if reset <= timestamp {
+            return pending(Basis::Expired);
+        }
+        if reset - timestamp > window.period() + RESET_JITTER as i64 {
+            return pending(Basis::UnknownReset);
+        }
+
+        self.insert(
+            window,
+            Sample {
+                timestamp,
+                used,
+                reset,
+            },
+        );
+        let mut result = assess(window, &self.samples, self.level == Level::Surplus);
+        self.update_level(result.level);
+        result.level = self.level;
+        result.easing = self.easing_to.is_some();
+        (result, true)
+    }
+
+    fn update_level(&mut self, next: Level) {
+        if next != Level::Pending && self.level >= Level::Caution && next < self.level {
+            if let Some(first) = self.easing_to {
+                // Only relax as far as *both* new observations support.
+                self.level = first.max(next);
+                self.easing_to =
+                    (self.level >= Level::Caution && next < self.level).then_some(next);
+            } else {
+                self.easing_to = Some(next);
+            }
+        } else {
+            self.level = next;
+            self.easing_to = None;
+        }
+    }
+
+    fn insert(&mut self, window: Window, mut sample: Sample) {
+        if let Some(last) = self.samples.last().copied() {
+            if sample.timestamp <= last.timestamp
+                || (sample.reset < last.reset - RESET_JITTER as i64
+                    && last.reset > sample.timestamp)
+            {
+                return;
+            }
+            let boundary = sample.timestamp >= last.reset
+                || sample.reset.abs_diff(last.reset) > RESET_JITTER
+                || self
+                    .samples
+                    .iter()
+                    .any(|s| s.used - sample.used >= RESET_DROP);
+            if boundary {
+                *self = Self::default();
+            } else {
+                sample.reset = last.reset;
+            }
+        }
+
+        // Keep the newest point even for manual refreshes, plus one sample
+        // before the cutoff for interpolation. A 1-minute poll stays useful
+        // for 5h without retaining thousands of weekly observations.
+        let (spacing, horizon, limit) = match window {
+            Window::Session => (MINUTE, HOUR, 128),
+            Window::Weekly => (10 * MINUTE, 3 * DAY, 512),
+        };
+        let n = self.samples.len();
+        if n >= 2 && self.samples[n - 1].timestamp - self.samples[n - 2].timestamp < spacing {
+            self.samples.pop();
+        }
+        self.samples.push(sample);
+        let before = self
+            .samples
+            .partition_point(|s| s.timestamp < sample.timestamp - horizon);
+        let remove = before
+            .saturating_sub(1)
+            .max(self.samples.len().saturating_sub(limit));
+        self.samples.drain(..remove);
+    }
+}
+
+fn history_path() -> Option<PathBuf> {
+    Some(
+        dirs::data_local_dir()?
+            .join("CodexUsage")
+            .join("pace-history.json"),
+    )
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".pace-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // Same-volume replacement (MoveFileExW with REPLACE_EXISTING on
+        // Windows). Never delete or truncate the existing file first.
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn warning_relaxes_only_to_a_level_supported_by_two_new_observations() {
+        use Level::*;
+        let mut series = Series::default();
+        for (input, expected) in [
+            (Warning, Warning),
+            (Normal, Warning),
+            (Warning, Warning),
+            (Caution, Warning),
+            (Normal, Caution),
+            (Normal, Normal),
+            (Caution, Caution),
+            (Warning, Warning),
+        ] {
+            series.update_level(input);
+            assert_eq!(series.level, expected);
+        }
+    }
+
+    #[test]
+    fn corrections_do_not_erase_history_but_early_resets_and_deadline_changes_do() {
+        let mut series = Series::default();
+        for (i, used) in [48.0, 49.0, 48.0, 50.0].into_iter().enumerate() {
+            series.insert(
+                Window::Session,
+                Sample {
+                    timestamp: 1000 + i as i64 * 300,
+                    used,
+                    reset: if i == 1 { 10_120 } else { 10_000 },
+                },
+            );
+        }
+        assert_eq!(series.samples.len(), 4);
+        assert_eq!(consumption(&series.samples, 1000, 1900, 1200), Some(2.0));
+        series.insert(
+            Window::Session,
+            Sample {
+                timestamp: 2200,
+                used: 45.0,
+                reset: 10_000,
+            },
+        );
+        assert_eq!(series.samples.len(), 1);
+        series.insert(
+            Window::Session,
+            Sample {
+                timestamp: 2500,
+                used: 49.0,
+                reset: 10_000,
+            },
+        );
+        series.insert(
+            Window::Session,
+            Sample {
+                timestamp: 2800,
+                used: 49.0,
+                reset: 10_121,
+            },
+        );
+        assert_eq!(series.samples.len(), 1);
+        series.insert(
+            Window::Session,
+            Sample {
+                timestamp: 2900,
+                used: 80.0,
+                reset: 10_000,
+            },
+        );
+        assert_eq!(series.samples.last().unwrap().used, 49.0);
+    }
+
+    #[test]
+    fn high_frequency_data_stays_bounded_and_keeps_the_interpolation_boundary() {
+        for (window, horizon, limit) in
+            [(Window::Session, HOUR, 128), (Window::Weekly, 3 * DAY, 512)]
+        {
+            let mut series = Series::default();
+            for timestamp in (0..=horizon + 3600).step_by(5) {
+                series.insert(
+                    window,
+                    Sample {
+                        timestamp,
+                        used: 20.0,
+                        reset: window.period(),
+                    },
+                );
+            }
+            assert!(series.samples.len() <= limit);
+            assert_eq!(series.samples.last().unwrap().timestamp, horizon + 3600);
+            assert!(series.samples[0].timestamp <= 3600);
+            assert_eq!(
+                consumption(&series.samples, 3600, horizon + 3600, 2 * HOUR),
+                Some(0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn replace_keeps_old_bytes_on_sharing_violation_and_cleans_temporary_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "codex-pace-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("pace-history.json");
+        replace_file(&path, b"original").unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(replace_file(&path, b"partial").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        drop(reader);
+        replace_file(&path, b"replaced").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replaced");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}

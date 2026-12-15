@@ -1,0 +1,477 @@
+use super::*;
+use crate::models::UsageData;
+use Level::*;
+
+const NOW: i64 = 2_000_000_000;
+const POLL: u32 = 900_000;
+
+fn points(reset: i64, observations: &[(i64, f64)]) -> Vec<Sample> {
+    observations
+        .iter()
+        .map(|&(offset, used)| Sample {
+            timestamp: NOW + offset,
+            used,
+            reset: NOW + reset,
+        })
+        .collect()
+}
+
+fn section(used: f64, deadline: i64) -> UsageSection {
+    UsageSection::new(Some(used), time(NOW + deadline))
+}
+
+fn usage(offset: i64, used: f64, reset: i64) -> UsageData {
+    UsageData {
+        observed_at: time(NOW + offset).unwrap(),
+        session: section(used, reset),
+        weekly: UsageSection::default(),
+    }
+}
+
+fn close(actual: Option<f64>, expected: f64) {
+    assert!(
+        (actual.unwrap() - expected).abs() < EPSILON,
+        "{actual:?} vs {expected}"
+    );
+}
+
+#[test]
+fn five_hour_distinguishes_idle_and_burst_at_identical_remaining_quota() {
+    for step in [1, 5, 15] {
+        for (start, expected, rate) in [(50.0, Surplus, 0.0), (0.0, Warning, 140.0)] {
+            let mut history = History::default();
+            let mut snapshot = Snapshot::default();
+            for minute in (-60..=0).step_by(step) {
+                let mut data = usage(
+                    minute * MINUTE,
+                    if minute < 0 { start } else { 50.0 },
+                    2 * HOUR,
+                );
+                (snapshot, _) = history.observe(&mut data);
+            }
+            let a = snapshot.session;
+            assert_eq!(a.section.remaining(), Some(50.0));
+            assert_eq!(a.level, expected);
+            close(a.budget, 25.0);
+            close(a.forecast, rate);
+            if rate == 0.0 {
+                assert_eq!(a.outcome, Some(Outcome::Left(50.0)));
+            } else {
+                assert_eq!(a.outcome, Some(Outcome::RunsOut(time(NOW + 1286).unwrap())));
+            }
+        }
+    }
+}
+
+#[test]
+fn irregular_samples_interpolate_only_inside_covered_intervals() {
+    let samples = points(
+        2 * HOUR,
+        &[
+            (-3900, 6.0),
+            (-3200, 13.0),
+            (-2200, 23.0),
+            (-1100, 34.0),
+            (0, 45.0),
+        ],
+    );
+    let a = assess(Window::Session, &samples, false);
+    assert_eq!(a.basis, Basis::Blended);
+    close(a.forecast, 36.0);
+    let hourly = points(HOUR, &[(-HOUR, 10.0), (0, 20.0)]);
+    let estimate = session_rate(&hourly, NOW);
+    assert_eq!(
+        (estimate.forecast, estimate.basis),
+        (Some(10.0), Basis::Hour)
+    );
+    let quarter = points(HOUR, &[(-900, 20.0), (0, 20.0)]);
+    let q = assess(Window::Session, &quarter, false);
+    assert_eq!((q.level, q.basis), (Normal, Basis::QuarterHour));
+    let gap = points(HOUR, &[(-4 * HOUR, 10.0), (0, 20.0)]);
+    let a = assess(Window::Session, &gap, false);
+    assert_eq!(
+        (a.level, a.basis, a.forecast),
+        (Normal, Basis::Provisional, None)
+    );
+    for seconds in [20 * MINUTE, 65 * MINUTE] {
+        for extra in [0, 1] {
+            let s = points(HOUR, &[(-seconds - extra, 0.0), (0, 1.0)]);
+            assert_eq!(session_rate(&s, NOW).forecast.is_some(), extra == 0);
+        }
+    }
+}
+
+#[test]
+fn age_can_only_suspend_a_frozen_forecast_until_the_next_observation() {
+    let mut h = History::default();
+    let mut data = usage(0, 90.0, 45 * MINUTE);
+    let (s, _) = h.observe(&mut data);
+    assert_eq!(s.session.level, Warning);
+    assert_eq!(
+        s.at(time(NOW + 15 * MINUTE).unwrap(), POLL).session,
+        s.session
+    );
+    assert_eq!(
+        s.at(time(NOW + 30 * MINUTE).unwrap(), POLL).session.basis,
+        Basis::Stale
+    );
+    assert_eq!(
+        s.at(time(NOW + 45 * MINUTE).unwrap(), POLL).session.basis,
+        Basis::Expired
+    );
+    assert_eq!(
+        s.at(time(NOW - 1).unwrap(), POLL).session.basis,
+        Basis::ClockReversed
+    );
+    assert_eq!(
+        s.until_stale(time(NOW).unwrap(), POLL),
+        Some(Duration::from_secs(1800))
+    );
+}
+
+#[test]
+fn boundaries_do_not_invert_equalities_or_latch_unreliable_blue() {
+    for (window, red) in [(Window::Session, 13.0), (Window::Weekly, 12.5)] {
+        for (rate, expected) in [
+            (10.0, Normal),
+            (10.01, Caution),
+            (red, Caution),
+            (red + 0.01, Warning),
+        ] {
+            assert_eq!(classify(window, rate, 10.0, 0.0, true, false), expected);
+        }
+        for (surplus, blue, expected) in [
+            (20.0, false, Surplus),
+            (19.99, false, Normal),
+            (15.0, true, Surplus),
+            (14.99, true, Normal),
+        ] {
+            assert_eq!(classify(window, 5.0, 10.0, surplus, true, blue), expected);
+        }
+        assert_eq!(classify(window, 0.0, 10.0, 50.0, false, true), Normal);
+        assert_eq!(classify(window, 15.0, 10.0, -10.0, true, true), Warning);
+    }
+    assert_eq!(provisional(40.0, 2 * HOUR), Normal);
+    assert_eq!(provisional(30.0, 2 * HOUR), Caution);
+    assert_eq!(provisional(29.99, 2 * HOUR), Warning);
+}
+
+// Build hourly observations; the supplied daily totals run oldest to newest.
+fn days(daily: &[f64], remaining: f64, until_reset: i64) -> Vec<Sample> {
+    let mut used = 100.0 - remaining - daily.iter().sum::<f64>();
+    let mut timestamp = NOW - daily.len() as i64 * DAY;
+    let reset = NOW + until_reset;
+    let mut samples = vec![Sample {
+        timestamp,
+        used,
+        reset,
+    }];
+    for day in daily {
+        for hour in 1..=24 {
+            timestamp += HOUR;
+            samples.push(Sample {
+                timestamp,
+                used: used + *day * hour as f64 / 24.0,
+                reset,
+            });
+        }
+        used += day;
+    }
+    samples
+}
+
+#[test]
+fn weekly_normalizes_available_days_and_skips_gaps_without_inventing_idle_time() {
+    let mut samples = days(&[10.0, 40.0, 6.0], 35.0, 3 * DAY);
+    samples.retain(|s| s.timestamp <= NOW - 2 * DAY || s.timestamp >= NOW - DAY);
+    close(
+        weekly_rate(&samples, NOW).forecast,
+        (6.0 * 0.5 + 10.0 * 0.2) / 0.7,
+    );
+    close(
+        weekly_rate(&days(&[10.0, 6.0], 35.0, 3 * DAY), NOW).forecast,
+        7.5,
+    );
+    close(weekly_rate(&days(&[0.0], 35.0, 3 * DAY), NOW).forecast, 0.0);
+    let offline = points(3 * DAY, &[(-3 * DAY, 10.0), (-DAY, 20.0), (0, 30.0)]);
+    let a = assess(Window::Weekly, &offline, false);
+    assert_eq!((a.level, a.basis, a.forecast), (Pending, Basis::Gap, None));
+    close(a.average, 20.0 / 3.0);
+    let short = points(3 * DAY, &[(-DAY + 1, 10.0), (0, 30.0)]);
+    assert_eq!(weekly_rate(&short, NOW).basis, Basis::FirstDay);
+}
+
+#[test]
+fn both_buckets_prioritize_exhaustion_over_history_but_never_past_reset() {
+    let mut history = History::default();
+    for at in [-HOUR, 0] {
+        let mut data = usage(at, 100.0, 3600);
+        data.weekly = section(100.0, 3600);
+        let (s, _) = history.observe(&mut data);
+        for assessment in [s.session, s.weekly] {
+            assert_eq!(
+                (assessment.level, assessment.basis),
+                (Warning, Basis::Exhausted)
+            );
+            assert_eq!(
+                assessment
+                    .at(time(NOW + HOUR).unwrap(), Duration::MAX)
+                    .level,
+                Pending
+            );
+        }
+    }
+    let mut data = usage(60, 100.0, 3600);
+    data.session.resets_at = None;
+    let (s, bytes) = history.observe(&mut data);
+    assert!(bytes.is_none());
+    assert_eq!(s.session.basis, Basis::UnknownReset);
+    assert_eq!(s.session.section.remaining(), Some(0.0));
+    assert_eq!(s.weekly.basis, Basis::Missing);
+    let mut expired = usage(HOUR, 100.0, HOUR);
+    assert_eq!(
+        history.observe(&mut expired).0.session.basis,
+        Basis::Expired
+    );
+}
+
+#[test]
+fn repeated_samples_cannot_release_a_warning_and_a_new_cycle_does_not_inherit_it() {
+    let mut h = History::default();
+    let mut first = usage(-1800, 90.0, HOUR);
+    assert_eq!(h.observe(&mut first).0.session.level, Warning);
+    let mut next = usage(-900, 90.0, HOUR);
+    let (snapshot, bytes) = h.observe(&mut next);
+    assert_eq!(snapshot.session.level, Warning);
+    assert!(snapshot.session.easing);
+    let mut restarted = History::decode(&bytes.unwrap(), time(NOW).unwrap()).unwrap();
+    for offset in [-900, -1000] {
+        let mut repeated = usage(offset, 99.0, HOUR);
+        let (s, bytes) = restarted.observe(&mut repeated);
+        assert!(bytes.is_none());
+        assert_eq!(s.session, snapshot.session);
+        assert_eq!(repeated.session.percentage, Some(90.0));
+    }
+    let mut last = usage(0, 90.0, HOUR);
+    assert_eq!(restarted.observe(&mut last).0.session.level, Normal);
+    let mut reset = usage(0, 0.0, 5 * HOUR);
+    assert_eq!(h.observe(&mut reset).0.session.level, Normal);
+}
+
+#[test]
+fn old_weekly_rows_migrate_independently_of_missing_session_and_survive_restart() {
+    let mut rows = days(&[8.0], 64.0, 3 * DAY);
+    rows.pop();
+    rows.reverse();
+    let mut legacy = serde_json::json!({"samples":rows});
+    let items = legacy["samples"].as_array_mut().unwrap();
+    items.push(serde_json::json!({"timestamp":NOW-100,"used":0.0,"reset":null}));
+    items.push(serde_json::json!({"timestamp":NOW-50,"used":110.0,"reset":NOW+3*DAY}));
+    let mut h = History::decode(legacy.to_string().as_bytes(), time(NOW).unwrap()).unwrap();
+    let mut data = usage(0, 25.0, 2 * HOUR);
+    data.weekly = section(36.0, 3 * DAY);
+    let (s, bytes) = h.observe(&mut data);
+    close(s.weekly.forecast, 8.0);
+    assert_eq!(s.weekly.level, Surplus);
+    let bytes = bytes.unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(stored["samples"].as_array().unwrap().len(), 25);
+    assert_eq!(stored["session"]["samples"].as_array().unwrap().len(), 1);
+    let mut h = History::decode(&bytes, time(NOW + HOUR).unwrap()).unwrap();
+    let mut no_session = usage(900, 0.0, 2 * HOUR);
+    no_session.session = UsageSection::default();
+    no_session.weekly = data.weekly;
+    let (s, _) = h.observe(&mut no_session);
+    assert_eq!(s.session.basis, Basis::Missing);
+    assert_eq!(s.weekly.level, Surplus);
+    let mut no_week = usage(HOUR, 25.0, 2 * HOUR);
+    let (s, _) = h.observe(&mut no_week);
+    assert_eq!(s.session.level, Surplus);
+    assert_eq!(s.weekly.basis, Basis::Missing);
+}
+
+#[test]
+fn compare_synthetic_patterns() {
+    // Compare the same known observations with d2623de. This isolates the
+    // forecast from warning hysteresis. The scenarios are not production logs.
+    for (start, expected) in [(50.0, Surplus), (0.0, Warning)] {
+        let samples = points(2 * HOUR, &[(-HOUR, start), (-900, start), (0, 50.0)]);
+        let result = assess(Window::Session, &samples, false);
+        let old = provisional(50.0, 2 * HOUR);
+        println!(
+            "5h start {start} -> 50  old {old:?}  new {:?} {:?} {:?}",
+            result.level, result.forecast, result.outcome
+        );
+        assert_eq!((old, result.level), (Normal, expected));
+    }
+    for (pattern, remaining, until, rate, expected) in [
+        ([0., 0., 24.], 30., 3 * DAY, 12., Caution),
+        ([24., 0., 0.], 30., 3 * DAY, 4.8, Normal),
+        ([8., 8., 8.], 30., 3 * DAY, 8., Normal),
+        ([8., 12., 12.], 64., 3 * DAY + DAY / 2, 11.2, Surplus),
+    ] {
+        let result = assess(Window::Weekly, &days(&pattern, remaining, until), false);
+        let old_rate = pattern.iter().sum::<f64>() / 3.0;
+        let old = classify(
+            Window::Weekly,
+            old_rate,
+            result.budget.unwrap(),
+            0.,
+            false,
+            false,
+        );
+        println!(
+            "7d {pattern:?}  old {old_rate:.2} {old:?}  new {:.2} {:?} {:?}",
+            result.forecast.unwrap(),
+            result.level,
+            result.outcome
+        );
+        close(result.forecast, rate);
+        assert_eq!((old, result.level), (Normal, expected));
+        if expected == Surplus {
+            let Some(Outcome::Left(v)) = result.outcome else {
+                panic!("missing surplus")
+            };
+            close(Some(v), 24.8);
+        }
+    }
+
+    // A steady hour, a lasting change, and an isolated burst/pause can have
+    // exactly the same past. Report sensitivity to what happens next.
+    for scenario in ["continues", "reverts", "steady"] {
+        let (mut count, mut old_correct, mut new_correct, mut blues, mut true_blues) =
+            (0, 0, 0, 0, 0);
+        let (mut initial_blue, mut initial_risk, mut guarded_risk) = (0, 0, 0);
+        for prev in [0., 4., 12., 24., 36., 48.] {
+            for recent in [0., 4., 12., 24., 36., 48.] {
+                if (scenario == "steady") != (prev == recent) {
+                    continue;
+                }
+                for remaining in [10., 20., 30., 40., 50.] {
+                    let used = 100. - remaining;
+                    let samples = points(
+                        2 * HOUR,
+                        &[
+                            (-HOUR, used - 0.75 * prev - 0.25 * recent),
+                            (-900, used - 0.25 * recent),
+                            (0, used),
+                        ],
+                    );
+                    let next = if scenario == "reverts" { prev } else { recent };
+                    let actual_risk = next * 2. > remaining;
+                    let result = assess(Window::Session, &samples, false);
+                    count += 1;
+                    old_correct +=
+                        i32::from((provisional(remaining, 2 * HOUR) >= Caution) == actual_risk);
+                    new_correct += i32::from((result.level >= Caution) == actual_risk);
+                    if remaining - 2. * result.forecast.unwrap() + EPSILON >= 20. {
+                        initial_blue += 1;
+                        initial_risk += i32::from(actual_risk);
+                    }
+                    if result.level == Surplus {
+                        guarded_risk += i32::from(actual_risk);
+                        blues += 1;
+                        true_blues += i32::from(remaining - next * 2. >= 20.);
+                    }
+                }
+            }
+        }
+        println!("5h {scenario} risk correct old {old_correct}/{count} new {new_correct}/{count}, surplus >=20 confirmed {true_blues}/{blues}");
+        println!("5h {scenario} depleted among blue: proposal {initial_risk}/{initial_blue}, guarded {guarded_risk}/{blues}");
+        assert_eq!(guarded_risk, 0);
+        if scenario == "steady" {
+            assert_eq!(new_correct, count);
+        }
+    }
+    for scenario in ["continues", "reverts"] {
+        let (mut old_error, mut new_error, mut count) = (0., 0., 0);
+        let (mut initial, mut danger, mut guarded, mut after, mut cases) = (0, 0, 0, 0, 0);
+        for previous in [0., 4., 8., 16., 24.] {
+            for recent in [0., 4., 8., 16., 24.] {
+                if previous == recent {
+                    continue;
+                }
+                let pattern = [previous, previous, recent];
+                let future = if scenario == "continues" {
+                    recent
+                } else {
+                    previous
+                };
+                for rem in [20., 30., 40., 50., 60., 70., 80.] {
+                    if pattern.iter().sum::<f64>() + rem > 100. {
+                        continue;
+                    }
+                    cases += 1;
+                    let a = assess(Window::Weekly, &days(&pattern, rem, 3 * DAY), false);
+                    if rem - 3. * a.forecast.unwrap() + EPSILON >= 20. {
+                        initial += 1;
+                        danger += i32::from(rem < future * 3.);
+                    }
+                    if a.level == Surplus {
+                        guarded += 1;
+                        after += i32::from(rem < future * 3.);
+                    }
+                }
+                let baseline = pattern.iter().sum::<f64>() / 3.;
+                let rate = weekly_rate(&days(&pattern, 25., 3 * DAY), NOW)
+                    .forecast
+                    .unwrap();
+                old_error += (baseline - future).abs();
+                new_error += (rate - future).abs();
+                count += 1;
+            }
+        }
+        println!("7d {scenario} n={cases} depleted among blue: proposal {danger}/{initial}, guarded {after}/{guarded}");
+        assert_eq!(after, 0);
+        println!(
+            "7d {scenario} n={count} mean absolute error old {:.2} new {:.2} pt/day",
+            old_error / count as f64,
+            new_error / count as f64
+        );
+    }
+}
+
+#[test]
+fn localized_details_cover_both_windows_and_date_crossings_without_infinite_estimates() {
+    use crate::localization::LanguageId;
+    let snapshot = Snapshot {
+        session: assess(
+            Window::Session,
+            &points(2 * HOUR, &[(-HOUR, 0.), (-900, 0.), (0, 50.)]),
+            false,
+        ),
+        weekly: assess(Window::Weekly, &days(&[0., 0., 0.], 64., 3 * DAY), false),
+    };
+    for language in LanguageId::ALL {
+        let strings = language.strings();
+        let t = strings.pace;
+        let text = snapshot.details(strings, time(NOW).unwrap(), |at| {
+            at.map(|v| {
+                if seconds(v).unwrap() > NOW {
+                    "2033-05-19 00:11".into()
+                } else {
+                    "2033-05-18 23:50".into()
+                }
+            })
+        });
+        for label in [
+            strings.session_window,
+            strings.weekly_window,
+            t.budget,
+            t.forecast,
+            t.updated,
+            t.left,
+            t.runs_out,
+            t.surplus,
+            t.warning,
+            "140.0",
+            "0.0",
+            "2033-05-19 00:11",
+            "2033-05-18 23:50",
+        ] {
+            assert!(text.contains(label), "{language:?} {label} {text}");
+        }
+        assert!(!text.contains("NaN"));
+        assert!(!text.contains("∞"));
+    }
+}

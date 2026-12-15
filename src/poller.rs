@@ -38,11 +38,7 @@ pub enum PollError {
     RequestFailed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsageWindowKind {
-    Session,
-    Weekly,
-}
+pub use crate::models::UsageWindowKind;
 
 impl PollError {
     pub fn category(self) -> &'static str {

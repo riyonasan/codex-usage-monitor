@@ -70,9 +70,7 @@ struct AppState {
     session_text: String,
     weekly_percent: Option<f64>,
     weekly_text: String,
-    codex_session_percent: Option<f64>,
     codex_session_text: String,
-    codex_weekly_percent: Option<f64>,
     codex_weekly_text: String,
     antigravity_session_percent: Option<f64>,
     antigravity_session_text: String,
@@ -89,6 +87,7 @@ struct AppState {
 
     data: Option<AppUsageData>,
     pace_history: pace::History,
+    pace_snapshot: pace::Snapshot,
 
     poll_interval_ms: u32,
     retry_count: u32,
@@ -1076,15 +1075,16 @@ fn refresh_usage_texts(state: &mut AppState) {
         state.weekly_text = "!".to_string();
     }
 
-    if let Some(codex) = data.codex.as_ref() {
+    if data.codex.is_some() {
+        let snapshot = state.codex_snapshot(SystemTime::now());
         state.codex_session_text = poller::format_line(
-            &codex.session,
+            &snapshot.session.section,
             strings,
             show_remaining,
             poller::UsageWindowKind::Session,
         );
         state.codex_weekly_text = poller::format_line(
-            &codex.weekly,
+            &snapshot.weekly.section,
             strings,
             show_remaining,
             poller::UsageWindowKind::Weekly,
@@ -1120,42 +1120,30 @@ fn set_window_title(hwnd: HWND, strings: Strings) {
     }
 }
 
-fn pace_details() -> String {
+impl AppState {
+    fn codex_snapshot(&self, now: SystemTime) -> pace::Snapshot {
+        if self.show_codex
+            && self.last_poll_ok
+            && self.data.as_ref().is_some_and(|data| data.codex.is_some())
+        {
+            self.pace_snapshot.at(now, self.poll_interval_ms)
+        } else {
+            pace::Snapshot::default()
+        }
+    }
+}
+
+fn pace_details() -> (String, String) {
     let state = lock_state();
     let Some(s) = state.as_ref() else {
-        return "--".into();
+        return ("Codex Usage".into(), "--".into());
     };
-    let ja = s.language == LanguageId::Japanese;
-    if !s.last_poll_ok {
-        return if ja {
-            "使用量を取得できていないため、ペース判定は保留中です。"
-        } else {
-            "Waiting for a successful usage refresh."
-        }
-        .into();
-    }
-    let Some(codex) = s.data.as_ref().and_then(|data| data.codex.as_ref()) else {
-        return if ja {
-            "Codexの使用量がありません。"
-        } else {
-            "No Codex usage available."
-        }
-        .into();
-    };
-    let assessment = s.pace_history.weekly(&codex.weekly, SystemTime::now());
-    let budget = assessment
-        .budget_per_day
-        .map(|n| format!("{n:.1}"))
-        .unwrap_or_else(|| "--".into());
-    let recent = assessment
-        .recent_per_day
-        .map(|n| format!("{n:.1}"))
-        .unwrap_or_else(|| "--".into());
-    if ja {
-        format!("7d 計画の目安\nこれから使える量：1日 {budget} ポイント\n最近の消費：1日 {recent} ポイント\n\n1ポイント＝残量100％→99％の消費です。\n直近最大3日（未使用の時間も含む）の平均と比較します。\n履歴24時間未満・リセット日時不明の場合、予測は保留します。\n\n5h：残り時間の割合に対して残量が少ないと黄色、75％未満で赤。\n7d：最近の消費が1日の目安を超えると黄色、1.25倍を超えると赤。\n通常色は安全の保証ではありません。利用予定によって結果は変わります。")
-    } else {
-        format!("7d planning guide\nAvailable budget: {budget} percentage points/day\nRecent consumption: {recent} points/day\n\nBased on up to 3 days, including idle time.\nPrediction needs 24 hours of history and a known reset time.\n\n5h: yellow below proportional remaining quota; red below 75% of it.\n7d: yellow above daily budget; red above 1.25 times budget.\nNormal color is not a guarantee; future usage can change.")
-    }
+    let strings = s.language.strings();
+    let now = SystemTime::now();
+    let details = s
+        .codex_snapshot(now)
+        .details(strings, now, format_precise_reset_time);
+    (format!("Codex Usage — {}", strings.pace.menu), details)
 }
 
 fn show_info_message(hwnd: HWND, title: &str, message: &str) {
@@ -1692,6 +1680,17 @@ fn claude_accent_color() -> Color {
     Color::from_hex("#D97757")
 }
 
+fn codex_pace_color(level: pace::Level, is_dark: bool) -> Option<Color> {
+    let (dark, light) = match level {
+        pace::Level::Normal => return None,
+        pace::Level::Pending => ("#ACACAC", "#606060"),
+        pace::Level::Surplus => ("#61BBFF", "#0052B5"),
+        pace::Level::Caution => ("#F2CC60", "#886200"),
+        pace::Level::Warning => ("#FF8585", "#B42318"),
+    };
+    Some(Color::from_hex(if is_dark { dark } else { light }))
+}
+
 fn codex_accent_color(is_dark: bool) -> Color {
     if is_dark {
         Color::from_hex("#F5F5F5")
@@ -1872,9 +1871,7 @@ pub fn run() {
                 session_text: "--".to_string(),
                 weekly_percent: None,
                 weekly_text: "--".to_string(),
-                codex_session_percent: None,
                 codex_session_text: "--".to_string(),
-                codex_weekly_percent: None,
                 codex_weekly_text: "--".to_string(),
                 antigravity_session_percent: None,
                 antigravity_session_text: "--".to_string(),
@@ -1890,6 +1887,7 @@ pub fn run() {
                 notified_quota_windows: settings.notified_quota_windows.into_iter().collect(),
                 data: None,
                 pace_history: pace::History::load(),
+                pace_snapshot: pace::Snapshot::default(),
                 poll_interval_ms: settings.poll_interval_ms,
                 retry_count: 0,
                 force_notify_auth_error: false,
@@ -2012,9 +2010,8 @@ fn render_layered() {
         session_text,
         weekly_pct,
         weekly_text,
-        codex_session_pct,
+        snapshot,
         codex_session_text,
-        codex_weekly_pct,
         codex_weekly_text,
         antigravity_session_pct,
         antigravity_session_text,
@@ -2038,9 +2035,8 @@ fn render_layered() {
                 s.session_text.clone(),
                 s.weekly_percent,
                 s.weekly_text.clone(),
-                s.codex_session_percent,
+                s.codex_snapshot(SystemTime::now()),
                 s.codex_session_text.clone(),
-                s.codex_weekly_percent,
                 s.codex_weekly_text.clone(),
                 s.antigravity_session_percent,
                 s.antigravity_session_text.clone(),
@@ -2136,9 +2132,8 @@ fn render_layered() {
             &session_text,
             weekly_pct,
             &weekly_text,
-            codex_session_pct,
+            snapshot,
             &codex_session_text,
-            codex_weekly_pct,
             &codex_weekly_text,
             antigravity_session_pct,
             &antigravity_session_text,
@@ -2370,9 +2365,8 @@ fn paint_content(
     session_text: &str,
     weekly_pct: Option<f64>,
     weekly_text: &str,
-    codex_session_pct: Option<f64>,
+    snapshot: pace::Snapshot,
     codex_session_text: &str,
-    codex_weekly_pct: Option<f64>,
     codex_weekly_text: &str,
     antigravity_session_pct: Option<f64>,
     antigravity_session_text: &str,
@@ -2386,27 +2380,13 @@ fn paint_content(
     codex_accent: &Color,
     antigravity_accent: &Color,
 ) {
-    let (session_level, weekly_level) = {
-        let state = lock_state();
-        state
-            .as_ref()
-            .filter(|s| s.last_poll_ok)
-            .and_then(|s| {
-                s.data.as_ref()?.codex.as_ref().map(|data| {
-                    let now = SystemTime::now();
-                    (
-                        pace::five_hour(&data.session, now),
-                        s.pace_history.weekly(&data.weekly, now).level,
-                    )
-                })
-            })
-            .unwrap_or_default()
-    };
+    let session_level = snapshot.session.level;
+    let weekly_level = snapshot.weekly.level;
     unsafe {
         let session_pct = usage_percent_for_display(language, session_pct);
         let weekly_pct = usage_percent_for_display(language, weekly_pct);
-        let codex_session_pct = usage_percent_for_display(language, codex_session_pct);
-        let codex_weekly_pct = usage_percent_for_display(language, codex_weekly_pct);
+        let codex_session_pct = snapshot.session.section.remaining().unwrap_or_default();
+        let codex_weekly_pct = snapshot.weekly.section.remaining().unwrap_or_default();
         let antigravity_session_pct = usage_percent_for_display(language, antigravity_session_pct);
         let antigravity_weekly_pct = usage_percent_for_display(language, antigravity_weekly_pct);
         let (label_width, text_width) = usage_layout_widths(language);
@@ -2498,7 +2478,11 @@ fn paint_content(
                 session_pct,
                 session_text,
                 codex_session_pct,
-                codex_session_text,
+                if snapshot.session.basis == pace::Basis::Expired {
+                    "--"
+                } else {
+                    codex_session_text
+                },
                 session_level,
                 antigravity_session_pct,
                 antigravity_session_text,
@@ -2528,7 +2512,11 @@ fn paint_content(
                 weekly_pct,
                 weekly_text,
                 codex_weekly_pct,
-                codex_weekly_text,
+                if snapshot.weekly.basis == pace::Basis::Expired {
+                    "--"
+                } else {
+                    codex_weekly_text
+                },
                 weekly_level,
                 antigravity_weekly_pct,
                 antigravity_weekly_text,
@@ -2596,7 +2584,8 @@ fn do_poll(send_hwnd: SendHwnd) {
     };
 
     match poller::poll(show_claude_code, show_codex, show_antigravity) {
-        Ok(data) => {
+        Ok(mut data) => {
+            let mut history_bytes = None;
             let mut state = lock_state();
             let mut quota_alerts = Vec::new();
             if let Some(s) = state.as_mut() {
@@ -2607,12 +2596,8 @@ fn do_poll(send_hwnd: SendHwnd) {
                     s.session_percent = None;
                     s.weekly_percent = None;
                 }
-                if let Some(codex) = data.codex.as_ref() {
-                    s.codex_session_percent = codex.session.percentage;
-                    s.codex_weekly_percent = codex.weekly.percentage;
-                } else if s.show_codex {
-                    s.codex_session_percent = None;
-                    s.codex_weekly_percent = None;
+                if let Some(codex) = data.codex.as_mut() {
+                    (s.pace_snapshot, history_bytes) = s.pace_history.observe(codex);
                 }
                 if let Some(antigravity) = data.antigravity.as_ref() {
                     s.antigravity_session_percent = antigravity.session.percentage;
@@ -2629,9 +2614,6 @@ fn do_poll(send_hwnd: SendHwnd) {
                 }
 
                 quota_alerts = collect_low_quota_alerts(s, &data);
-                if let Some(codex) = data.codex.as_ref() {
-                    s.pace_history.record(&codex.weekly, codex.observed_at);
-                }
                 s.data = Some(data);
                 s.last_poll_ok = true;
                 refresh_usage_texts(s);
@@ -2650,6 +2632,9 @@ fn do_poll(send_hwnd: SendHwnd) {
                 s.auth_watch_snapshot.clear();
             }
             drop(state);
+            if let Some(bytes) = history_bytes {
+                pace::History::save(&bytes);
+            }
 
             for alert in &quota_alerts {
                 tray_icon::notify_balloon(hwnd, alert.kind, &alert.title, &alert.message);
@@ -2840,7 +2825,10 @@ fn schedule_countdown_timer() {
             .as_ref()
             .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
     ];
-    let min_delay = delays.into_iter().flatten().min();
+    let stale = s
+        .pace_snapshot
+        .until_stale(SystemTime::now(), s.poll_interval_ms);
+    let min_delay = delays.into_iter().flatten().chain(stale).min();
 
     let ms = min_delay
         .unwrap_or(Duration::from_secs(60))
@@ -3435,8 +3423,8 @@ unsafe extern "system" fn wnd_proc(
                     });
                 }
                 IDM_PACE_DETAILS => {
-                    let message = pace_details();
-                    show_info_message(hwnd, "Codex Usage — Pace", &message);
+                    let (title, message) = pace_details();
+                    show_info_message(hwnd, &title, &message);
                 }
                 IDM_VERSION_ACTION => {
                     let (install_channel, release) = {
@@ -3777,11 +3765,7 @@ fn show_context_menu(hwnd: HWND) {
 
         let menu = CreatePopupMenu().unwrap();
 
-        let pace_label = native_interop::wide_str(if language == LanguageId::Japanese {
-            "消費ペース・1日の目安"
-        } else {
-            "Consumption pace / daily budget"
-        });
+        let pace_label = native_interop::wide_str(strings.pace.menu);
         let _ = AppendMenuW(
             menu,
             MENU_ITEM_FLAGS(0),
@@ -4193,9 +4177,8 @@ fn paint(hdc: HDC, hwnd: HWND) {
         session_text,
         weekly_pct,
         weekly_text,
-        codex_session_pct,
+        snapshot,
         codex_session_text,
-        codex_weekly_pct,
         codex_weekly_text,
         antigravity_session_pct,
         antigravity_session_text,
@@ -4217,9 +4200,8 @@ fn paint(hdc: HDC, hwnd: HWND) {
                 s.session_text.clone(),
                 s.weekly_percent,
                 s.weekly_text.clone(),
-                s.codex_session_percent,
+                s.codex_snapshot(SystemTime::now()),
                 s.codex_session_text.clone(),
-                s.codex_weekly_percent,
                 s.codex_weekly_text.clone(),
                 s.antigravity_session_percent,
                 s.antigravity_session_text.clone(),
@@ -4283,9 +4265,8 @@ fn paint(hdc: HDC, hwnd: HWND) {
             &session_text,
             weekly_pct,
             &weekly_text,
-            codex_session_pct,
+            snapshot,
             &codex_session_text,
-            codex_weekly_pct,
             &codex_weekly_text,
             antigravity_session_pct,
             &antigravity_session_text,
@@ -4351,15 +4332,11 @@ fn draw_row(
     } else {
         *text_color
     };
-    let warning_color = match codex_level {
-        pace::Level::Normal => None,
-        pace::Level::Caution => Some(Color::from_hex(if is_dark { "#F2CC60" } else { "#916900" })),
-        pace::Level::Warning => Some(Color::from_hex(if is_dark { "#FF8585" } else { "#B42318" })),
-    };
-    if let Some(color) = warning_color {
+    let pace_color = codex_pace_color(codex_level, is_dark);
+    if let Some(color) = pace_color {
         codex_value_color = color;
     }
-    let codex_accent = warning_color.as_ref().unwrap_or(codex_accent);
+    let codex_accent = pace_color.as_ref().unwrap_or(codex_accent);
 
     unsafe {
         let label_width_px = sc(label_width);
@@ -4532,6 +4509,97 @@ fn draw_rounded_rect(hdc: HDC, rect: &RECT, color: &Color, radius: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_gauges_draw_blue_and_zero_quota_text_on_both_themes() {
+        // Paint into a private memory bitmap. No app window, desktop capture,
+        // system theme changes, credentials or network are involved.
+        fn luminance(color: Color) -> f64 {
+            let linear = |v: u8| {
+                let c = v as f64 / 255.;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        for dark in [true, false] {
+            let blue = codex_pace_color(pace::Level::Surplus, dark).unwrap();
+            let red = codex_pace_color(pace::Level::Warning, dark).unwrap();
+            let track = Color::from_hex(if dark { "#444444" } else { "#AAAAAA" });
+            let bg = Color::from_hex(if dark { "#1C1C1C" } else { "#F3F3F3" });
+            let (a, b) = (luminance(blue), luminance(bg));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            println!("dark={dark} blue contrast {ratio:.2}");
+            assert!(ratio >= 4.5 && blue.b > blue.g && blue.g > blue.r);
+            assert_ne!(blue.to_colorref(), codex_accent_color(dark).to_colorref());
+            unsafe {
+                let dc = CreateCompatibleDC(HDC::default());
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: 300,
+                        biHeight: -60,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let bitmap =
+                    CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let old = SelectObject(dc, bitmap);
+                let _ = SetBkMode(dc, TRANSPARENT);
+                for (y, value, text, level) in [
+                    (0, 50., "50%", pace::Level::Surplus),
+                    (20, 0., "0%", pace::Level::Warning),
+                    (40, 0., "--", pace::Level::Pending),
+                ] {
+                    draw_row(
+                        dc,
+                        0,
+                        y,
+                        dark,
+                        &bg,
+                        "5h",
+                        0.,
+                        "",
+                        value,
+                        text,
+                        level,
+                        0.,
+                        "",
+                        false,
+                        true,
+                        false,
+                        &claude_accent_color(),
+                        &codex_accent_color(dark),
+                        &antigravity_accent_color(),
+                        &track,
+                        LABEL_WIDTH,
+                        TEXT_WIDTH,
+                    );
+                }
+                let x = sc(LABEL_WIDTH) + sc(LABEL_RIGHT_MARGIN);
+                assert_eq!(GetPixel(dc, x + 20, 6).0, blue.to_colorref());
+                assert_eq!(GetPixel(dc, x + 80, 6).0, track.to_colorref());
+                for y in [26, 46] {
+                    assert_eq!(GetPixel(dc, x + 20, y).0, track.to_colorref());
+                }
+                let start = x + model_usage_width(SEGMENT_COUNT, 0);
+                for (y, color) in [(0, blue), (20, red)] {
+                    assert!((y..y + SEGMENT_H).any(|row| (start..start + TEXT_WIDTH)
+                        .any(|col| GetPixel(dc, col, row).0 == color.to_colorref())));
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(bitmap);
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
 
     #[test]
     fn tray_clicks_and_monitor_restore_have_separate_messages() {

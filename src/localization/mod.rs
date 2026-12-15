@@ -179,8 +179,44 @@ mod tests {
     }
 }
 
+#[derive(Debug)]
+pub struct PaceText {
+    pub menu: &'static str,
+    pub allow_model: &'static str,
+    pub pending: &'static str,
+    pub surplus: &'static str,
+    pub normal: &'static str,
+    pub caution: &'static str,
+    pub warning: &'static str,
+    pub remaining: &'static str,
+    pub time_left: &'static str,
+    pub budget: &'static str,
+    pub forecast: &'static str,
+    pub hour: &'static str,
+    pub day: &'static str,
+    pub left: &'static str,
+    pub runs_out: &'static str,
+    pub updated: &'static str,
+    pub missing: &'static str,
+    pub unknown: &'static str,
+    pub expired: &'static str,
+    pub stale: &'static str,
+    pub clock: &'static str,
+    pub provisional: &'static str,
+    pub short: &'static str,
+    pub hourly: &'static str,
+    pub variable: &'static str,
+    pub first_day: &'static str,
+    pub gap: &'static str,
+    pub average: &'static str,
+    pub exhausted: &'static str,
+    pub easing: &'static str,
+    pub note: &'static str,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Strings {
+    pub pace: &'static PaceText,
     pub window_title: &'static str,
     pub refresh: &'static str,
     pub update_frequency: &'static str,
