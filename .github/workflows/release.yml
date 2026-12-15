@@ -21,8 +21,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Test on Windows
+        run: cargo test --locked
+
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Prepare release assets
         shell: pwsh
