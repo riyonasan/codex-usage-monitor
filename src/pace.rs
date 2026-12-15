@@ -189,8 +189,10 @@ fn consumption(samples: &[Sample], start: i64, end: i64, max_gap: i64) -> Option
 
 struct Estimate {
     forecast: Option<f64>,
-    // Evaluate the faster measured pace before promising a surplus.
+    // Keep a 15-point cushion at the faster recent rate. A return to
+    // an earlier, non-overlapping pace must at least last until reset.
     check_rate: Option<f64>,
+    earlier_peak: Option<f64>,
     basis: Basis,
 }
 
@@ -207,6 +209,9 @@ fn session_rate(samples: &[Sample], now: i64) -> Estimate {
         forecast,
         basis,
         check_rate: long.map(|h| short.map_or(h, |q| q.max(h))),
+        earlier_peak: short.zip(long).and_then(|_| {
+            consumption(samples, now - HOUR, now - 15 * MINUTE, 65 * MINUTE).map(|used| used / 0.75)
+        }),
     }
 }
 
@@ -221,21 +226,25 @@ fn weekly_rate(samples: &[Sample], now: i64) -> Estimate {
         return Estimate {
             forecast: None,
             check_rate: None,
+            earlier_peak: None,
             basis,
         };
     };
     let mut sum = latest * 0.5;
     let mut weights = 0.5;
+    let mut earlier_peak: Option<f64> = None;
     for (end, weight) in [(now - DAY, 0.3), (now - 2 * DAY, 0.2)] {
         if let Some(used) = consumption(samples, end - DAY, end, 2 * HOUR) {
             sum += used * weight;
             weights += weight;
+            earlier_peak = Some(earlier_peak.map_or(used, |peak| peak.max(used)));
         }
     }
     Estimate {
         forecast: Some(sum / weights),
         basis: Basis::Daily,
         check_rate: Some(latest),
+        earlier_peak,
     }
 }
 
@@ -295,6 +304,7 @@ fn assess(window: Window, samples: &[Sample], was_blue: bool) -> Assessment {
         forecast: rate,
         basis,
         check_rate,
+        earlier_peak,
     } = match window {
         Window::Session => session_rate(samples, current.timestamp),
         Window::Weekly => weekly_rate(samples, current.timestamp),
@@ -312,7 +322,8 @@ fn assess(window: Window, samples: &[Sample], was_blue: bool) -> Assessment {
             was_blue,
         );
         if result.level == Level::Surplus
-            && check_rate.is_some_and(|v| remaining - v * units + EPSILON < 15.0)
+            && (check_rate.is_some_and(|v| remaining - v * units + EPSILON < 15.0)
+                || earlier_peak.is_some_and(|v| v > budget + EPSILON))
         {
             result.level = Level::Normal;
             result.basis = Basis::Variable;

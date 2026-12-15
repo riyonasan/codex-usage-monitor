@@ -309,6 +309,7 @@ fn compare_synthetic_patterns() {
         ([24., 0., 0.], 30., 3 * DAY, 4.8, Normal),
         ([8., 8., 8.], 30., 3 * DAY, 8., Normal),
         ([8., 12., 12.], 64., 3 * DAY + DAY / 2, 11.2, Surplus),
+        ([0., 24., 0.], 55., 3 * DAY, 7.2, Normal),
     ] {
         let result = assess(Window::Weekly, &days(&pattern, remaining, until), false);
         let old_rate = pattern.iter().sum::<f64>() / 3.0;
@@ -383,52 +384,112 @@ fn compare_synthetic_patterns() {
             assert_eq!(new_correct, count);
         }
     }
-    for scenario in ["continues", "reverts"] {
-        let (mut old_error, mut new_error, mut count) = (0., 0., 0);
-        let (mut initial, mut danger, mut guarded, mut after, mut cases) = (0, 0, 0, 0, 0);
-        for previous in [0., 4., 8., 16., 24.] {
-            for recent in [0., 4., 8., 16., 24.] {
-                if previous == recent {
-                    continue;
-                }
-                let pattern = [previous, previous, recent];
-                let future = if scenario == "continues" {
-                    recent
-                } else {
-                    previous
-                };
-                for rem in [20., 30., 40., 50., 60., 70., 80.] {
-                    if pattern.iter().sum::<f64>() + rem > 100. {
-                        continue;
-                    }
-                    cases += 1;
-                    let a = assess(Window::Weekly, &days(&pattern, rem, 3 * DAY), false);
-                    if rem - 3. * a.forecast.unwrap() + EPSILON >= 20. {
-                        initial += 1;
-                        danger += i32::from(rem < future * 3.);
-                    }
-                    if a.level == Surplus {
-                        guarded += 1;
-                        after += i32::from(rem < future * 3.);
-                    }
-                }
-                let baseline = pattern.iter().sum::<f64>() / 3.;
-                let rate = weekly_rate(&days(&pattern, 25., 3 * DAY), NOW)
-                    .forecast
-                    .unwrap();
-                old_error += (baseline - future).abs();
-                new_error += (rate - future).abs();
-                count += 1;
+}
+
+// A hypothetical next pace is drawn from *each* observed period in turn.
+// Compare the proposal and actual colors on identical, feasible histories.
+struct BlueGrid<const N: usize> {
+    cases: usize,
+    proposed: usize,
+    guarded: usize,
+    proposed_empty: [usize; N],
+    guarded_empty: [usize; N],
+}
+
+impl<const N: usize> BlueGrid<N> {
+    fn new() -> Self {
+        Self {
+            cases: 0,
+            proposed: 0,
+            guarded: 0,
+            proposed_empty: [0; N],
+            guarded_empty: [0; N],
+        }
+    }
+
+    fn record(&mut self, result: Assessment, remaining: f64, time_left: f64, rates: [f64; N]) {
+        self.cases += 1;
+        let proposed = remaining - time_left * result.forecast.unwrap() + EPSILON >= 20.;
+        let guarded = result.level == Surplus;
+        self.proposed += usize::from(proposed);
+        self.guarded += usize::from(guarded);
+        for (i, rate) in rates.into_iter().enumerate() {
+            if rate * time_left > remaining + EPSILON {
+                self.proposed_empty[i] += usize::from(proposed);
+                self.guarded_empty[i] += usize::from(guarded);
             }
         }
-        println!("7d {scenario} n={cases} depleted among blue: proposal {danger}/{initial}, guarded {after}/{guarded}");
-        assert_eq!(after, 0);
+    }
+
+    fn check(self, expected: (usize, usize, usize)) {
         println!(
-            "7d {scenario} n={count} mean absolute error old {:.2} new {:.2} pt/day",
-            old_error / count as f64,
-            new_error / count as f64
+            "{} cases, depleted among blue (newest first): proposal {:?}/{}, guarded {:?}/{}",
+            self.cases, self.proposed_empty, self.proposed, self.guarded_empty, self.guarded
+        );
+        assert_eq!((self.cases, self.proposed, self.guarded), expected);
+        assert_eq!(self.guarded_empty, [0; N]);
+    }
+}
+
+#[test]
+fn compare_synthetic_patterns_blue_across_session_lengths() {
+    let mut grid = BlueGrid::<2>::new();
+    let rates = [0., 4., 12., 24., 36., 48.];
+    for prev in rates {
+        for recent in rates {
+            for remaining in (10..=90).step_by(5) {
+                let remaining = remaining as f64;
+                let used = 100. - remaining;
+                let first = used - 0.75 * prev - 0.25 * recent;
+                if first < 0. {
+                    continue;
+                }
+                for half_hours in 1..=8 {
+                    let samples = points(
+                        half_hours * HOUR / 2,
+                        &[(-HOUR, first), (-900, used - 0.25 * recent), (0, used)],
+                    );
+                    let result = assess(Window::Session, &samples, false);
+                    grid.record(result, remaining, half_hours as f64 / 2., [recent, prev]);
+                }
+            }
+        }
+    }
+    grid.check((4120, 1558, 1342));
+}
+
+#[test]
+fn compare_synthetic_patterns_independent_weekly_days() {
+    let mut grid = BlueGrid::<3>::new();
+    let mut errors = [[0.; 2]; 3];
+    let rates = [0., 4., 8., 16., 24.];
+    for a in rates {
+        for b in rates {
+            for c in rates {
+                for rem in [20., 30., 40., 50., 60., 70., 80.] {
+                    if a + b + c + rem > 100. {
+                        continue;
+                    }
+                    let result = assess(Window::Weekly, &days(&[a, b, c], rem, 3 * DAY), false);
+                    grid.record(result, rem, 3., [c, b, a]);
+                    for (error, future) in errors.iter_mut().zip([c, b, a]) {
+                        error[0] += ((a + b + c) / 3. - future).abs();
+                        error[1] += (result.forecast.unwrap() - future).abs();
+                    }
+                }
+            }
+        }
+    }
+    for (i, [old, new]) in errors.into_iter().enumerate() {
+        println!(
+            "7d repeat day -{} MAE old {:.2} new {:.2} pt/day",
+            i + 1,
+            old / grid.cases as f64,
+            new / grid.cases as f64
         );
     }
+    assert!(errors[0][1] < errors[0][0]);
+    grid.check((673, 291, 216));
 }
 
 #[test]
@@ -510,6 +571,16 @@ fn blue_needs_fast_pace_margin_and_retains_exactly_fifteen_points() {
     assert_eq!(assess(Window::Session, &stable, false).level, Normal);
     let week = assess(Window::Weekly, &days(&[0., 0., 16.], 45., 3 * DAY), false);
     assert_eq!((week.level, week.basis), (Normal, Basis::Variable));
+    let bounce = points(3 * HOUR, &[(-HOUR, 12.), (-900, 30.), (0, 30.)]);
+    assert_eq!(
+        assess(Window::Session, &bounce, false).basis,
+        Basis::Variable
+    );
+    // An earlier heavy day may return. At exactly the budget it still lasts.
+    let at_budget = assess(Window::Weekly, &days(&[0., 18., 0.], 54., 3 * DAY), false);
+    assert_eq!(at_budget.level, Surplus);
+    let over = assess(Window::Weekly, &days(&[0., 18.1, 0.], 54., 3 * DAY), true);
+    assert_eq!((over.level, over.basis), (Normal, Basis::Variable));
     let boundary = assess(Window::Weekly, &days(&[0., 0., 10.], 45., 3 * DAY), false);
     assert_eq!(boundary.level, Surplus);
 }
