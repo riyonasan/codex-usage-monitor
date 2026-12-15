@@ -6,6 +6,7 @@ Codex Usage keeps authentication failures separate from transient service failur
 
 | Simplified Chinese | Other languages | Meaning | Recommended action |
 |---|---|---|---|
+| `--` | `--` | No valid reading for this quota or waiting for a reset | Wait for a new reading. A missing window leaves the gauge empty. |
 | `!` | `!` | Enabled service credentials are missing or expired | Sign in with the relevant CLI/app, then refresh Codex Usage. Claude Desktop login does not count as Claude Code CLI login. |
 | `网络` | `NET` | Network or TLS connection failed | Check connectivity, VPN, proxy, and firewall settings |
 | `限流` | `429` | Provider rate limit | Wait for the provider retry window; Codex Usage retries with backoff |
@@ -13,6 +14,12 @@ Codex Usage keeps authentication failures separate from transient service failur
 | `错误` | `ERR` | Invalid or unsupported response | Enable diagnostics and inspect the log |
 
 Authentication failures pause provider polling until the credential source changes, preventing repeated login notifications. Transient failures use exponential backoff up to the configured refresh interval.
+
+For Codex, run `codex login` again. The monitor checks for changes to `$CODEX_HOME/auth.json` or `~/.codex/auth.json` about every 30 seconds during an authentication error. Other enabled services keep their own schedules. For Claude Code, use `/login` in the CLI. For Antigravity, sign in again in the app. Manual refresh is also available.
+
+The model-call option in Settings defaults to off, including after upgrades. Enabling it permits model execution through Codex or Claude CLI (Windows or WSL for Claude) and Claude Messages API fallback. These calls may consume quota or incur charges.
+
+After a reset the affected provider retries at five-second intervals up to six times per deadline. Rate limits and transient errors take precedence. A gray Codex gauge indicates a pending assessment. Check **Consumption pace / daily budget** for the reason.
 
 ## Diagnostic log
 
