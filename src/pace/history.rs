@@ -71,8 +71,9 @@ impl History {
 
     pub fn save(bytes: &[u8]) {
         if let Some(path) = history_path() {
-            if let Err(error) = replace_file(&path, bytes) {
-                crate::diagnose::log_error("unable to replace pace history", error);
+            match replace_file(&path, bytes) {
+                Ok(()) => crate::diagnose::log("pace history saved"),
+                Err(error) => crate::diagnose::log_error("unable to replace pace history", error),
             }
         }
     }
@@ -110,7 +111,11 @@ impl Series {
         let pending = |basis| {
             (
                 Assessment {
-                    section,
+                    section: if basis == Basis::UnknownReset {
+                        UsageSection::new(Some(used), None)
+                    } else {
+                        section
+                    },
                     observed_at: Some(at),
                     basis,
                     ..Assessment::default()

@@ -196,7 +196,7 @@ fn weekly_normalizes_available_days_and_skips_gaps_without_inventing_idle_time()
     let offline = points(3 * DAY, &[(-3 * DAY, 10.0), (-DAY, 20.0), (0, 30.0)]);
     let a = assess(Window::Weekly, &offline, false);
     assert_eq!((a.level, a.basis, a.forecast), (Pending, Basis::Gap, None));
-    close(a.average, 20.0 / 3.0);
+    close(a.average.map(|(value, _)| value), 20.0 / 3.0);
     let short = points(3 * DAY, &[(-DAY + 1, 10.0), (0, 30.0)]);
     assert_eq!(weekly_rate(&short, NOW).basis, Basis::FirstDay);
 }
@@ -474,4 +474,46 @@ fn localized_details_cover_both_windows_and_date_crossings_without_infinite_esti
         assert!(!text.contains("NaN"));
         assert!(!text.contains("∞"));
     }
+}
+
+#[test]
+fn short_weekly_averages_remain_informational_and_never_change_the_color() {
+    for elapsed in [HOUR - 1, HOUR, DAY - 1] {
+        let a = assess(
+            Window::Weekly,
+            &points(3 * DAY, &[(-elapsed, 20.), (0, 22.)]),
+            false,
+        );
+        assert_eq!(
+            (a.level, a.basis, a.forecast, a.outcome),
+            (Pending, Basis::FirstDay, None, None)
+        );
+        if elapsed >= HOUR {
+            let (rate, span) = a.average.unwrap();
+            close(Some(rate), 2. * DAY as f64 / elapsed as f64);
+            assert_eq!(span.as_secs(), elapsed as u64);
+        } else {
+            assert!(a.average.is_none());
+        }
+    }
+}
+
+#[test]
+fn blue_needs_fast_pace_margin_and_retains_exactly_fifteen_points() {
+    let samples = points(2 * HOUR, &[(-HOUR, 42.), (-900, 60.), (0, 60.)]);
+    let pause = assess(Window::Session, &samples, false);
+    assert_eq!((pause.level, pause.basis), (Normal, Basis::Variable));
+    close(pause.forecast, 7.2);
+    let steady = points(HOUR, &[(-HOUR, 75.), (-900, 82.5), (0, 85.)]);
+    // Exactly 15 left at reset with zero recent consumption.
+    let mut stable = steady;
+    for sample in &mut stable {
+        sample.used = 85.;
+    }
+    assert_eq!(assess(Window::Session, &stable, true).level, Surplus);
+    assert_eq!(assess(Window::Session, &stable, false).level, Normal);
+    let week = assess(Window::Weekly, &days(&[0., 0., 16.], 45., 3 * DAY), false);
+    assert_eq!((week.level, week.basis), (Normal, Basis::Variable));
+    let boundary = assess(Window::Weekly, &days(&[0., 0., 10.], 45., 3 * DAY), false);
+    assert_eq!(boundary.level, Surplus);
 }

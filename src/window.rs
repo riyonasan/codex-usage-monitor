@@ -696,6 +696,7 @@ fn append_provider_alerts(
         "session",
         strings.session_window,
         &usage.session,
+        SystemTime::now(),
     );
     append_quota_alert(
         alerts,
@@ -708,6 +709,7 @@ fn append_provider_alerts(
         "weekly",
         strings.weekly_window,
         &usage.weekly,
+        SystemTime::now(),
     );
 }
 
@@ -723,11 +725,19 @@ fn append_quota_alert(
     window_key: &str,
     window_label: &str,
     section: &crate::models::UsageSection,
+    now: SystemTime,
 ) {
     let Some(remaining) = section.remaining() else {
         return;
     };
+    if section.resets_at.is_some_and(|deadline| deadline <= now) {
+        return;
+    }
     let prefix = format!("{provider_key}:{window_key}:");
+    // A missing deadline alone is insufficient to retire a known cycle.
+    if section.resets_at.is_none() && notified.iter().any(|k| k.starts_with(&prefix)) {
+        return;
+    }
     let reset_key = section
         .resets_at
         .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
@@ -4466,6 +4476,7 @@ mod tests {
             "session",
             "5h",
             &crate::models::UsageSection::default(),
+            UNIX_EPOCH,
         );
         assert!(alerts.is_empty());
         assert_eq!(notified, original);
@@ -4733,6 +4744,31 @@ mod tests {
     }
 
     #[test]
+    fn expired_or_undated_low_balance_does_not_replace_a_known_notification() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let original = BTreeSet::from(["codex:session:2000000500".to_owned()]);
+        let mut notified = original.clone();
+        let mut alerts = Vec::new();
+        for deadline in [None, Some(now), Some(now - Duration::from_secs(120))] {
+            append_quota_alert(
+                &mut alerts,
+                &mut notified,
+                20,
+                LanguageId::Japanese,
+                tray_icon::TrayIconKind::Codex,
+                "codex",
+                "Codex",
+                "session",
+                "5h",
+                &crate::models::UsageSection::new(Some(100.), deadline),
+                now,
+            );
+        }
+        assert!(alerts.is_empty());
+        assert_eq!(notified, original);
+    }
+
+    #[test]
     fn low_quota_alert_is_deduplicated_until_reset_window_changes() {
         let mut alerts = Vec::new();
         let mut notified = BTreeSet::new();
@@ -4753,6 +4789,7 @@ mod tests {
             "session",
             "5小时",
             &first,
+            UNIX_EPOCH,
         );
         append_quota_alert(
             &mut alerts,
@@ -4765,6 +4802,7 @@ mod tests {
             "session",
             "5小时",
             &first,
+            UNIX_EPOCH,
         );
         assert_eq!(alerts.len(), 1);
         assert!(alerts[0].message.contains("仅剩 15%"));
@@ -4784,6 +4822,7 @@ mod tests {
             "session",
             "5小时",
             &next,
+            UNIX_EPOCH,
         );
         assert_eq!(alerts.len(), 2);
         assert_eq!(notified.len(), 1);

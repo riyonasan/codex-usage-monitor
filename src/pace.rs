@@ -79,8 +79,8 @@ pub struct Assessment {
     pub forecast: Option<f64>,
     pub outcome: Option<Outcome>,
     pub easing: bool,
-    // The whole-span rate after a long gap is for reference only.
-    pub average: Option<f64>,
+    // An observed average (including idle time) is never a substitute for a forecast.
+    pub average: Option<(f64, Duration)>,
 }
 
 impl Assessment {
@@ -325,12 +325,13 @@ fn assess(window: Window, samples: &[Sample], was_blue: bool) -> Assessment {
         };
     } else if basis == Basis::Provisional {
         result.level = provisional(remaining, seconds_left);
-    } else if basis == Basis::Gap {
+    } else if matches!(basis, Basis::Gap | Basis::FirstDay) {
         let first = samples[0];
-        result.average = Some(
-            (current.used - first.used).max(0.0) * DAY as f64
-                / (current.timestamp - first.timestamp) as f64,
-        );
+        let elapsed = current.timestamp - first.timestamp;
+        if elapsed >= HOUR {
+            let average = (current.used - first.used).max(0.0) * DAY as f64 / elapsed as f64;
+            result.average = Some((average, Duration::from_secs(elapsed as u64)));
+        }
     }
     result
 }

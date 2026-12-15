@@ -75,8 +75,14 @@ impl Snapshot {
                 t.forecast,
                 rate(a.forecast)
             );
-            if let Some(average) = a.average {
-                let _ = writeln!(text, "{} {}", t.average, rate(Some(average)));
+            if let Some((average, span)) = a.average {
+                let _ = writeln!(
+                    text,
+                    "{} {}  ·  {}",
+                    t.average,
+                    rate(Some(average)),
+                    duration_label(span.as_secs(), strings)
+                );
             }
             match a.outcome {
                 Some(Outcome::RunsOut(at)) if a.basis != Basis::Exhausted => {
