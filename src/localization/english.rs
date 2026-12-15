@@ -30,7 +30,7 @@ pub(super) const STRINGS: Strings = Strings {
         variable: "At the faster pace less than 15 points remain, so blue is withheld",
         hourly: "60 min only",
         first_day: "Less than 24 h observed",
-        gap: "Gap in the last 24 h",
+        gap: "No reliable reading for 24 h ago",
         average: "Observed average (reference only)",
         exhausted: "Exhausted",
         easing: "Waiting for another reading to lower warning",

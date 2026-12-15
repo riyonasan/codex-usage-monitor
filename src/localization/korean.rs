@@ -30,7 +30,7 @@ pub(super) const STRINGS: Strings = Strings {
         variable: "빠른 속도 기준 잔량이 15포인트 미만이므로 파란색 표시 보류",
         hourly: "최근 60분만 사용",
         first_day: "관측 기간 24시간 미만",
-        gap: "최근 24시간에 긴 공백 발생",
+        gap: "24시간 전 사용량을 확인할 수 없음",
         average: "관측 구간 평균 (참고용)",
         exhausted: "한도 소진",
         easing: "경고 완화를 위해 다음 조회 대기 중",

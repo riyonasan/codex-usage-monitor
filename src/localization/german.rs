@@ -30,7 +30,7 @@ pub(super) const STRINGS: Strings = Strings {
         variable: "Bei höherem Tempo bleiben unter 15 Punkte, daher kein Blau",
         hourly: "Nur 60 Min.",
         first_day: "Weniger als 24 Std. erfasst",
-        gap: "Messlücke in den letzten 24 Std.",
+        gap: "Messwert von vor 24 Std. unsicher",
         average: "Gemessener Schnitt (Richtwert)",
         exhausted: "Kontingent aufgebraucht",
         easing: "Zum Senken der Warnstufe fehlt ein weiterer Messwert",

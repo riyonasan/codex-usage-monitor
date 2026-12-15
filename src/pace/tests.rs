@@ -185,21 +185,124 @@ fn days(daily: &[f64], remaining: f64, until_reset: i64) -> Vec<Sample> {
 fn weekly_normalizes_available_days_and_skips_gaps_without_inventing_idle_time() {
     let mut samples = days(&[10.0, 40.0, 6.0], 35.0, 3 * DAY);
     samples.retain(|s| s.timestamp <= NOW - 2 * DAY || s.timestamp >= NOW - DAY);
-    close(
-        weekly_rate(&samples, NOW).forecast,
-        (6.0 * 0.5 + 10.0 * 0.2) / 0.7,
-    );
+    // No interior observations on the middle day, but both counters are known.
+    close(weekly_rate(&samples, NOW).forecast, 17.0);
     close(
         weekly_rate(&days(&[10.0, 6.0], 35.0, 3 * DAY), NOW).forecast,
         7.5,
     );
     close(weekly_rate(&days(&[0.0], 35.0, 3 * DAY), NOW).forecast, 0.0);
     let offline = points(3 * DAY, &[(-3 * DAY, 10.0), (-DAY, 20.0), (0, 30.0)]);
-    let a = assess(Window::Weekly, &offline, false);
+    close(weekly_rate(&offline, NOW).forecast, 10.);
+    let missing_boundary = points(
+        3 * DAY,
+        &[
+            (-3 * DAY, 10.),
+            (-DAY - 4 * HOUR, 18.),
+            (-DAY + 4 * HOUR, 22.),
+            (0, 30.),
+        ],
+    );
+    let a = assess(Window::Weekly, &missing_boundary, false);
     assert_eq!((a.level, a.basis, a.forecast), (Pending, Basis::Gap, None));
     close(a.average.map(|(value, _)| value), 20.0 / 3.0);
     let short = points(3 * DAY, &[(-DAY + 1, 10.0), (0, 30.0)]);
     assert_eq!(weekly_rate(&short, NOW).basis, Basis::FirstDay);
+}
+
+#[test]
+fn daily_consumption_survives_sleep_but_not_uncertain_boundaries() {
+    // 09:00, 23:00, next 08:00, next 09:00.
+    let samples = points(
+        3 * DAY,
+        &[(-DAY, 20.), (-10 * HOUR, 30.), (-HOUR, 35.), (0, 37.)],
+    );
+    close(weekly_rate(&samples, NOW).forecast, 17.);
+    for (extra, valid) in [(0, true), (1, false)] {
+        let samples = points(
+            3 * DAY,
+            &[(-DAY - HOUR, 20.), (-DAY + HOUR + extra, 22.), (0, 25.)],
+        );
+        let a = assess(Window::Weekly, &samples, true);
+        if valid {
+            close(a.forecast, 4.);
+            assert_eq!(a.level, Surplus);
+        } else {
+            assert_eq!((a.level, a.basis, a.forecast), (Pending, Basis::Gap, None));
+        }
+    }
+    // A long gap spanning the older day's end must not be interpolated either.
+    let gap = points(
+        3 * DAY,
+        &[(-2 * DAY, 10.), (-DAY - 3 * HOUR, 15.), (0, 30.)],
+    );
+    assert_eq!(daily_consumption(&gap, NOW - DAY), None);
+    assert_eq!(weekly_boundary(&gap, NOW + 1), None);
+    assert_eq!(weekly_boundary(&gap, NOW - 2 * DAY - 1), None);
+}
+
+#[test]
+fn compare_synthetic_patterns_seven_days_with_nightly_sleep() {
+    let mut history = History::default();
+    let mut samples = Vec::new();
+    let (mut old, mut new) = (0, 0);
+    // 16 h online at the default 15-minute interval, then 8 h asleep.
+    for day in 0..7 {
+        for tick in 0..64 {
+            let offset = day * DAY + tick * 15 * MINUTE;
+            let used = day as f64 * 8. + tick as f64 / 8.;
+            let mut data = UsageData {
+                observed_at: time(NOW + offset).unwrap(),
+                weekly: section(used, 7 * DAY),
+                ..UsageData::default()
+            };
+            let a = history.observe(&mut data).0.weekly;
+            samples.push(Sample {
+                timestamp: NOW + offset,
+                used,
+                reset: NOW + 7 * DAY,
+            });
+            if day == 0 {
+                assert_eq!(a.forecast, None);
+                continue;
+            }
+            let end = NOW + offset;
+            old += usize::from(consumption(&samples, end - DAY, end, 2 * HOUR).is_some());
+            new += usize::from(a.forecast.is_some());
+            close(a.forecast, 8.);
+            assert_eq!(a.level, Surplus);
+        }
+    }
+    println!("7d nightly sleep: usable daily forecasts after day one {old}/384 -> {new}/384");
+    assert_eq!((old, new), (0, 384));
+}
+
+#[test]
+fn a_reset_during_sleep_starts_new_weekly_history_before_subtraction() {
+    for (before, after, old_reset, new_reset) in
+        [(30., 32., -4 * HOUR, 6 * DAY), (55., 2., 3 * DAY, 3 * DAY)]
+    {
+        let mut history = History::default();
+        for (offset, used, reset) in [
+            (-DAY, 20., old_reset),
+            (-9 * HOUR, before, old_reset),
+            (0, after, new_reset),
+        ] {
+            let mut data = UsageData {
+                observed_at: time(NOW + offset).unwrap(),
+                weekly: section(used, reset),
+                ..UsageData::default()
+            };
+            let a = history.observe(&mut data).0.weekly;
+            if offset == 0 {
+                assert_eq!(
+                    (a.basis, a.level, a.forecast, a.average),
+                    (Basis::FirstDay, Pending, None, None)
+                );
+                assert_eq!(a.section.percentage, Some(after));
+            }
+        }
+    }
 }
 
 #[test]

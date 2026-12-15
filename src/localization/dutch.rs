@@ -30,7 +30,7 @@ pub(super) const STRINGS: Strings = Strings {
         variable: "Bij het hogere tempo blijven minder dan 15 punten over, daarom geen blauw",
         hourly: "Alleen 60 min",
         first_day: "Minder dan 24 uur gemeten",
-        gap: "Meetonderbreking in de laatste 24 uur",
+        gap: "Geen betrouwbare meting voor 24 uur geleden",
         average: "Gemeten gemiddelde (indicatie)",
         exhausted: "Quotum op",
         easing: "Nog een meting nodig om waarschuwing te verlagen",

@@ -30,7 +30,7 @@ pub(super) const STRINGS: Strings = Strings {
         variable: "按较快速度预计剩余不足15点，暂不显示蓝色",
         hourly: "仅使用60分钟数据",
         first_day: "观测不足24小时",
-        gap: "过去24小时内有长时间缺测",
+        gap: "无法确定24小时前的用量",
         average: "观测期间平均值（仅供参考）",
         exhausted: "额度已用尽",
         easing: "等待下次获取后降低警告等级",

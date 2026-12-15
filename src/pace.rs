@@ -163,8 +163,11 @@ fn time(seconds: i64) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_secs(seconds.try_into().ok()?))
 }
 
-// Only interpolate a boundary bracketed by real samples. All intervals that
-// overlap the requested window must meet its gap limit, including the last one.
+fn interpolate(a: Sample, b: Sample, at: i64) -> f64 {
+    a.used + (b.used - a.used) * ((at - a.timestamp) as f64 / (b.timestamp - a.timestamp) as f64)
+}
+
+// Short-term rates need continuous coverage. A single long gap can hide a burst.
 fn consumption(samples: &[Sample], start: i64, end: i64, max_gap: i64) -> Option<f64> {
     let first = samples
         .partition_point(|s| s.timestamp <= start)
@@ -178,10 +181,6 @@ fn consumption(samples: &[Sample], start: i64, end: i64, max_gap: i64) -> Option
     {
         return None;
     }
-    let interpolate = |a: Sample, b: Sample, at: i64| {
-        a.used
-            + (b.used - a.used) * ((at - a.timestamp) as f64 / (b.timestamp - a.timestamp) as f64)
-    };
     let n = span.len();
     let used = interpolate(span[n - 2], span[n - 1], end) - interpolate(span[0], span[1], start);
     Some(used.max(0.0))
@@ -215,9 +214,27 @@ fn session_rate(samples: &[Sample], now: i64) -> Estimate {
     }
 }
 
+// Series already separates reset cycles. Cumulative counters at the two
+// day boundaries include any consumption while this PC was asleep. Only
+// interpolation *across* a boundary needs a gap limit.
+fn weekly_boundary(samples: &[Sample], at: i64) -> Option<f64> {
+    let index = samples.partition_point(|s| s.timestamp < at);
+    let right = *samples.get(index)?;
+    if right.timestamp == at {
+        return Some(right.used);
+    }
+    let left = samples[index.checked_sub(1)?];
+    (right.timestamp - left.timestamp <= 2 * HOUR).then(|| interpolate(left, right, at))
+}
+
+fn daily_consumption(samples: &[Sample], end: i64) -> Option<f64> {
+    let start_used = weekly_boundary(samples, end - DAY)?;
+    Some((weekly_boundary(samples, end)? - start_used).max(0.0))
+}
+
 fn weekly_rate(samples: &[Sample], now: i64) -> Estimate {
     // Don't project an older day's rate into an unobserved recent day.
-    let Some(latest) = consumption(samples, now - DAY, now, 2 * HOUR) else {
+    let Some(latest) = daily_consumption(samples, now) else {
         let basis = if now - samples[0].timestamp < DAY {
             Basis::FirstDay
         } else {
@@ -234,7 +251,7 @@ fn weekly_rate(samples: &[Sample], now: i64) -> Estimate {
     let mut weights = 0.5;
     let mut earlier_peak: Option<f64> = None;
     for (end, weight) in [(now - DAY, 0.3), (now - 2 * DAY, 0.2)] {
-        if let Some(used) = consumption(samples, end - DAY, end, 2 * HOUR) {
+        if let Some(used) = daily_consumption(samples, end) {
             sum += used * weight;
             weights += weight;
             earlier_peak = Some(earlier_peak.map_or(used, |peak| peak.max(used)));

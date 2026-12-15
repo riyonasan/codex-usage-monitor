@@ -30,7 +30,7 @@ pub(super) const STRINGS: Strings = Strings {
         variable: "Moins de 15 points au rythme rapide, bleu suspendu",
         hourly: "60 min seules",
         first_day: "Moins de 24 h de relevés",
-        gap: "Données manquantes sur les dernières 24 h",
+        gap: "La valeur d’il y a 24 h est incertaine",
         average: "Moyenne observée (indicative)",
         exhausted: "Quota épuisé",
         easing: "Autre relevé requis pour réduire l’alerte",

@@ -30,7 +30,7 @@ pub(super) const STRINGS: Strings = Strings {
         variable: "速い方のペースでは余剰が15ポイント未満のため、青を保留",
         hourly: "直近60分のみ",
         first_day: "観測が24時間未満",
-        gap: "直近24時間に長い欠測あり",
+        gap: "24時間前の使用率を確認できません",
         average: "観測区間の平均（参考）",
         exhausted: "残量なし",
         easing: "警告の解除待ち（次の取得で再判定）",
