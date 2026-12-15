@@ -97,6 +97,7 @@ struct AppState {
 
     taskbar_index: usize,
     taskbar_monitor_id: Option<String>,
+    taskbar_exact_only: bool,
     tray_offset: i32,
     dragging: bool,
     drag_start_mouse_x: i32,
@@ -260,70 +261,94 @@ fn relaunch_self() {
 /// dedicated thread (independent of the dead message loop) polls the taskbar
 /// handle and, when it changes, relaunches the widget as a fresh process.
 fn spawn_taskbar_watchdog() {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
-        let (stored, desired_monitor_id, hwnd) = {
-            let state = lock_state();
-            state
-                .as_ref()
-                .map(|s| {
-                    (
-                        s.taskbar_hwnd,
-                        s.taskbar_monitor_id.clone(),
-                        s.hwnd.to_hwnd(),
-                    )
-                })
-                .unwrap_or((None, None, HWND::default()))
-        };
-        // Only relevant once we have embedded into a taskbar at least once.
-        let Some(old) = stored else {
-            continue;
-        };
-        // The taskbar can destroy an embedded child during display/power
-        // reconfiguration while leaving the old taskbar handle unchanged.
-        // Check our own HWND as well as the taskbar HWND so the watchdog does
-        // not miss that case.
-        let own_window_gone = unsafe { !IsWindow(hwnd).as_bool() };
-        let taskbars = native_interop::find_taskbars();
-        let taskbar_changed =
-            !taskbars.is_empty() && !taskbars.iter().any(|taskbar| taskbar.hwnd == old);
-        let current_monitor_id = taskbars
-            .iter()
-            .find(|taskbar| taskbar.hwnd == old)
-            .map(|taskbar| taskbar.monitor_id.as_str());
-        let preferred_monitor_returned = preferred_monitor_returned(
-            desired_monitor_id.as_deref(),
-            current_monitor_id,
-            taskbars.iter().any(|taskbar| {
-                desired_monitor_id
-                    .as_deref()
-                    .is_some_and(|desired| taskbar.monitor_id == desired)
-            }),
-        );
-        if own_window_gone || taskbar_changed || preferred_monitor_returned {
-            if own_window_gone {
-                diagnose::log(format!(
-                    "watchdog: embedded window destroyed hwnd={:?} taskbar={:?} -> relaunching",
-                    hwnd.0, old.0
-                ));
-            } else if preferred_monitor_returned {
-                diagnose::log(format!(
-                    "watchdog: preferred monitor returned id={:?} current_taskbar={:?} -> relaunching",
-                    desired_monitor_id, old.0
-                ));
-            } else {
-                let new = taskbars[0].hwnd;
-                diagnose::log(format!(
-                    "watchdog: taskbar changed old={:?} new={:?} -> relaunching",
-                    old.0, new.0
-                ));
+    std::thread::spawn(move || {
+        let mut pending = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
+            let (stored, desired_monitor_id, exact_only, hwnd) = {
+                let state = lock_state();
+                state
+                    .as_ref()
+                    .map(|s| {
+                        (
+                            s.taskbar_hwnd,
+                            s.taskbar_monitor_id.clone(),
+                            s.taskbar_exact_only,
+                            s.hwnd.to_hwnd(),
+                        )
+                    })
+                    .unwrap_or((None, None, false, HWND::default()))
+            };
+            let Some(old) = stored else {
+                // Explorer may not have created any taskbars when we started.
+                if !hwnd.is_invalid() && !native_interop::find_taskbars().is_empty() {
+                    relaunch_self();
+                }
+                continue;
+            };
+            // The taskbar can destroy an embedded child during display/power
+            // reconfiguration while leaving the old taskbar handle unchanged.
+            // Check our own HWND as well as the taskbar HWND so the watchdog does
+            // not miss that case.
+            let own_window_gone = unsafe { !IsWindow(hwnd).as_bool() };
+            let taskbars = native_interop::find_taskbars();
+            let taskbar_changed =
+                !taskbars.is_empty() && !taskbars.iter().any(|bar| bar.hwnd == old);
+            let (preferred, strict) =
+                preferred_taskbar(&taskbars, desired_monitor_id.as_deref(), exact_only);
+            if strict && !exact_only {
+                {
+                    let mut state = lock_state();
+                    let Some(s) = state.as_mut() else { continue };
+                    if s.taskbar_monitor_id != desired_monitor_id {
+                        continue;
+                    }
+                    s.taskbar_exact_only = true;
+                }
+                save_state_settings();
             }
-            relaunch_self();
-        } else {
-            // Display recovery can reorder surviving taskbar children later
-            // than the power/display message. Reuse the existing watchdog.
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_APP_RESTORE_TASKBAR_ORDER, WPARAM(0), LPARAM(0));
+            let target = preferred.map(|i| taskbars[i].hwnd);
+            // Explorer can expose incomplete layouts during a display change.
+            // Only move a surviving widget after the same target appears twice.
+            let candidate = target.filter(|&h| h != old);
+            let preferred_monitor_returned = stable_target(&mut pending, candidate);
+            if own_window_gone
+                || (taskbar_changed && unsafe { !IsWindow(old).as_bool() })
+                || preferred_monitor_returned
+            {
+                // Do not undo a menu selection or drag made during enumeration.
+                if !lock_state().as_ref().is_some_and(|s| {
+                    s.taskbar_hwnd == stored
+                        && s.taskbar_monitor_id == desired_monitor_id
+                        && (own_window_gone || !s.dragging)
+                }) {
+                    pending = None;
+                    continue;
+                }
+                if own_window_gone {
+                    diagnose::log(format!(
+                        "watchdog: embedded window destroyed hwnd={:?} taskbar={:?} -> relaunching",
+                        hwnd.0, old.0
+                    ));
+                } else if preferred_monitor_returned {
+                    diagnose::log(format!(
+                        "watchdog: preferred monitor returned id={:?} current_taskbar={:?} -> relaunching",
+                        desired_monitor_id, old.0
+                    ));
+                } else {
+                    let new = taskbars[0].hwnd;
+                    diagnose::log(format!(
+                        "watchdog: taskbar changed old={:?} new={:?} -> relaunching",
+                        old.0, new.0
+                    ));
+                }
+                relaunch_self();
+            } else {
+                // Display recovery can reorder surviving taskbar children later
+                // than the power/display message. Reuse the existing watchdog.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_APP_RESTORE_TASKBAR_ORDER, WPARAM(0), LPARAM(0));
+                }
             }
         }
     });
@@ -392,6 +417,8 @@ struct SettingsFile {
     taskbar_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taskbar_monitor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    taskbar_exact_only: bool,
     #[serde(default = "default_poll_interval")]
     poll_interval_ms: u32,
     #[serde(default)]
@@ -426,6 +453,7 @@ impl Default for SettingsFile {
             tray_offset: 0,
             taskbar_index: 0,
             taskbar_monitor_id: None,
+            taskbar_exact_only: false,
             poll_interval_ms: default_poll_interval(),
             allow_model_calls: false,
             language: None,
@@ -574,6 +602,7 @@ fn save_state_settings() {
             tray_offset: s.tray_offset,
             taskbar_index: s.taskbar_index,
             taskbar_monitor_id: s.taskbar_monitor_id.clone(),
+            taskbar_exact_only: s.taskbar_exact_only,
             poll_interval_ms: s.poll_interval_ms,
             allow_model_calls: s.allow_model_calls,
             language: s
@@ -994,31 +1023,86 @@ fn toggle_widget_visibility(hwnd: HWND) {
     }
 }
 
-fn choose_taskbar_index(
-    monitor_ids: &[&str],
-    requested_monitor_id: Option<&str>,
-    requested_index: usize,
-) -> (usize, bool) {
-    if let Some(requested_monitor_id) = requested_monitor_id {
-        if let Some(index) = monitor_ids
-            .iter()
-            .position(|monitor_id| *monitor_id == requested_monitor_id)
-        {
-            return (index, true);
-        }
-    }
-    (
-        requested_index.min(monitor_ids.len().saturating_sub(1)),
-        false,
-    )
+// EnumDisplayDevices supplies MONITOR\<PnP model>\<driver class>\<instance>.
+// Reconnecting a panel can change the driver instance. Never infer a model
+// from a GDI display number, a friendly name or a generic monitor placeholder.
+fn monitor_model(id: &str) -> Option<&str> {
+    let mut parts = id.split('\\');
+    let (kind, model, class, instance) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (kind.eq_ignore_ascii_case("MONITOR")
+        && model.len() == 7
+        && model.is_ascii()
+        && model[..3].bytes().all(|b| b.is_ascii_alphabetic())
+        && model[3..].bytes().all(|b| b.is_ascii_hexdigit())
+        && !model.eq_ignore_ascii_case("Default")
+        && !model.eq_ignore_ascii_case("PNP09FF")
+        && class.eq_ignore_ascii_case("{4d36e96e-e325-11ce-bfc1-08002be10318}")
+        && !instance.is_empty()
+        && instance.bytes().all(|b| b.is_ascii_digit())
+        && parts.next().is_none())
+    .then_some(model)
 }
 
-fn preferred_monitor_returned(
-    desired_monitor_id: Option<&str>,
-    current_monitor_id: Option<&str>,
-    desired_is_available: bool,
-) -> bool {
-    desired_is_available && desired_monitor_id.is_some() && current_monitor_id != desired_monitor_id
+// Once two panels share a model, unplugging one must not turn its sibling
+// into a match. Remember this across watchdog relaunches until a new choice.
+fn monitor_choice<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    desired: &str,
+    exact_only: bool,
+) -> (Option<usize>, bool) {
+    let model = monitor_model(desired);
+    let mut exact = None;
+    let mut duplicate_id = false;
+    let mut by_model: Option<(usize, &str)> = None;
+    let mut duplicate_model = false;
+    let mut strict = exact_only;
+    for (i, id) in ids.enumerate() {
+        if id.eq_ignore_ascii_case(desired) {
+            duplicate_id |= exact.replace(i).is_some();
+        }
+        if model
+            .is_some_and(|m| monitor_model(id).is_some_and(|other| m.eq_ignore_ascii_case(other)))
+        {
+            // Transient overlapping taskbars may report the very same ID.
+            // Defer that snapshot without permanently disabling recovery.
+            if let Some((_, first)) = by_model {
+                strict |= !first.eq_ignore_ascii_case(id);
+                duplicate_model = true;
+            } else {
+                by_model = Some((i, id));
+            }
+        }
+    }
+    let selected = if duplicate_id {
+        None
+    } else if strict {
+        exact
+    } else {
+        exact.or_else(|| by_model.filter(|_| !duplicate_model).map(|(i, _)| i))
+    };
+    (selected, strict)
+}
+
+fn preferred_taskbar(
+    bars: &[native_interop::TaskbarWindow],
+    desired: Option<&str>,
+    exact_only: bool,
+) -> (Option<usize>, bool) {
+    match desired {
+        Some(id) => monitor_choice(
+            bars.iter().map(|bar| bar.monitor_id.as_str()),
+            id,
+            exact_only,
+        ),
+        None => (None, false),
+    }
+}
+
+fn stable_target<T: Copy + Eq>(pending: &mut Option<T>, target: Option<T>) -> bool {
+    let stable = target.is_some() && *pending == target;
+    *pending = target;
+    stable
 }
 
 fn attach_to_taskbar(
@@ -1032,14 +1116,11 @@ fn attach_to_taskbar(
         return false;
     }
 
-    let monitor_ids: Vec<&str> = taskbars
-        .iter()
-        .map(|taskbar| taskbar.monitor_id.as_str())
-        .collect();
-    let (index, matched_monitor) =
-        choose_taskbar_index(&monitor_ids, requested_monitor_id, requested_index);
+    let exact_only = lock_state().as_ref().is_some_and(|s| s.taskbar_exact_only);
+    let (preferred, strict) = preferred_taskbar(&taskbars, requested_monitor_id, exact_only);
+    let index = preferred.unwrap_or_else(|| requested_index.min(taskbars.len() - 1));
     let taskbar = taskbars[index].clone();
-    if requested_monitor_id.is_some() && !matched_monitor {
+    if requested_monitor_id.is_some() && preferred.is_none() {
         diagnose::log(format!(
             "saved monitor identity unavailable; using temporary fallback index={index} id={}",
             taskbar.monitor_id
@@ -1098,6 +1179,9 @@ fn attach_to_taskbar(
             // monitor. A temporary fallback for a missing saved identity must
             // never replace the user's choice.
             s.taskbar_monitor_id = Some(taskbar.monitor_id.clone());
+            s.taskbar_exact_only = preferred_taskbar(&taskbars, Some(&taskbar.monitor_id), false).1;
+        } else {
+            s.taskbar_exact_only = strict;
         }
         s.embedded = true;
     }
@@ -2051,6 +2135,7 @@ pub fn run() {
                 last_update_check_unix: settings.last_update_check_unix,
                 taskbar_index: settings.taskbar_index,
                 taskbar_monitor_id: settings.taskbar_monitor_id.clone(),
+                taskbar_exact_only: settings.taskbar_exact_only,
                 tray_offset: settings.tray_offset,
                 dragging: false,
                 drag_start_mouse_x: 0,
@@ -3498,6 +3583,7 @@ unsafe extern "system" fn wnd_proc(
                             let mut state = lock_state();
                             if let Some(s) = state.as_mut() {
                                 s.taskbar_monitor_id = Some(target_monitor_id.clone());
+                                s.taskbar_exact_only = false;
                             }
                         }
                         if attach_to_taskbar(hwnd, Some(&target_monitor_id), 0) {
@@ -4048,11 +4134,10 @@ fn show_context_menu(hwnd: HWND) {
                 PCWSTR::from_raw(label.as_ptr()),
             );
         }
-        if let Some(selected_index) = taskbars.iter().position(|taskbar| {
-            taskbar_monitor_id
-                .as_deref()
-                .is_some_and(|id| id == taskbar.monitor_id)
-        }) {
+        let exact_only = lock_state().as_ref().is_some_and(|s| s.taskbar_exact_only);
+        if let (Some(selected_index), _) =
+            preferred_taskbar(&taskbars, taskbar_monitor_id.as_deref(), exact_only)
+        {
             let _ = CheckMenuRadioItem(
                 monitor_menu,
                 IDM_MONITOR_BASE as u32,
@@ -4729,40 +4814,104 @@ mod tests {
         );
     }
 
-    #[test]
-    fn monitor_selection_survives_taskbar_enumeration_reorder() {
-        let ids = ["MONITOR-B", "MONITOR-A"];
-        assert_eq!(choose_taskbar_index(&ids, Some("MONITOR-A"), 0), (1, true));
+    fn preferred_index<'a>(ids: impl Iterator<Item = &'a str>, desired: &str) -> Option<usize> {
+        monitor_choice(ids, desired, false).0
     }
 
     #[test]
-    fn missing_saved_monitor_uses_fallback_without_matching_it() {
-        let ids = ["MONITOR-A"];
-        assert_eq!(choose_taskbar_index(&ids, Some("MONITOR-B"), 0), (0, false));
-        let returned_ids = ["MONITOR-A", "MONITOR-B"];
+    fn unplugged_twin_is_not_replaced_by_its_sibling_after_restart() {
+        let (index, strict) = monitor_choice([RETURNED, SAVED].into_iter(), SAVED, false);
+        assert_eq!((index, strict), (Some(1), true));
+        let settings = SettingsFile {
+            taskbar_monitor_id: Some(SAVED.into()),
+            taskbar_exact_only: strict,
+            ..Default::default()
+        };
+        let restored: SettingsFile =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(
-            choose_taskbar_index(&returned_ids, Some("MONITOR-B"), 0),
-            (1, true)
+            monitor_choice(
+                [OTHER, RETURNED].into_iter(),
+                SAVED,
+                restored.taskbar_exact_only
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            monitor_choice([SAVED].into_iter(), SAVED, true),
+            (Some(0), true)
+        );
+    }
+
+    const SAVED: &str = r"MONITOR\ACR0469\{4d36e96e-e325-11ce-bfc1-08002be10318}\0003";
+    const OTHER: &str = r"MONITOR\ACR0609\{4d36e96e-e325-11ce-bfc1-08002be10318}\0002";
+    const RETURNED: &str = r"MONITOR\ACR0469\{4d36e96e-e325-11ce-bfc1-08002be10318}\0004";
+
+    #[test]
+    fn monitor_selection_survives_reorder_and_instance_change() {
+        assert_eq!(
+            preferred_index(["MONITOR-B", "MONITOR-A"].into_iter(), "MONITOR-A"),
+            Some(1)
+        );
+        assert_eq!(preferred_index([OTHER].into_iter(), SAVED), None);
+        assert_eq!(
+            preferred_index([OTHER, RETURNED].into_iter(), SAVED),
+            Some(1)
+        );
+        assert_eq!(
+            preferred_index([RETURNED, OTHER].into_iter(), SAVED),
+            Some(0)
+        );
+        assert_eq!(
+            preferred_index([RETURNED].into_iter(), &SAVED.to_ascii_lowercase()),
+            Some(0)
         );
     }
 
     #[test]
-    fn watchdog_relaunches_when_preferred_monitor_returns() {
-        assert!(preferred_monitor_returned(
-            Some("MONITOR-B"),
-            Some("MONITOR-A"),
-            true
-        ));
-        assert!(!preferred_monitor_returned(
-            Some("MONITOR-B"),
-            Some("MONITOR-A"),
-            false
-        ));
-        assert!(!preferred_monitor_returned(
-            Some("MONITOR-B"),
-            Some("MONITOR-B"),
-            true
-        ));
+    fn duplicate_models_require_an_exact_unambiguous_id() {
+        let twin = SAVED.replace("0003", "0005");
+        assert_eq!(preferred_index([RETURNED, &twin].into_iter(), SAVED), None);
+        assert_eq!(
+            preferred_index([RETURNED, SAVED].into_iter(), SAVED),
+            Some(1)
+        );
+        assert_eq!(preferred_index([SAVED, SAVED].into_iter(), SAVED), None);
+    }
+
+    #[test]
+    fn overlapping_taskbars_do_not_permanently_disable_recovery() {
+        let (index, strict) = monitor_choice([RETURNED, RETURNED].into_iter(), SAVED, false);
+        assert_eq!((index, strict), (None, false));
+        assert_eq!(
+            monitor_choice([OTHER, RETURNED].into_iter(), SAVED, strict),
+            (Some(1), false)
+        );
+        assert_eq!(
+            monitor_choice([SAVED, SAVED].into_iter(), SAVED, false),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn invalid_ids_do_not_match_by_model() {
+        for id in [r"\\.\DISPLAY2", r"MONITOR\ACR0469", "Acer KA270H", ""] {
+            assert_eq!(preferred_index([RETURNED].into_iter(), id), None);
+        }
+        assert_eq!(
+            monitor_model(&SAVED.replace("ACR0469", "Default_Monitor")),
+            None
+        );
+    }
+
+    #[test]
+    fn watchdog_recovers_only_after_two_consistent_observations() {
+        let mut pending = None;
+        for target in [None, Some(2), None, Some(2), Some(3)] {
+            assert!(!stable_target(&mut pending, target));
+        }
+        assert!(stable_target(&mut pending, Some(3)));
+        assert!(!stable_target(&mut pending, None));
     }
 
     fn test_settings_json(language: &str) -> String {
