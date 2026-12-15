@@ -4,7 +4,7 @@ mod history;
 #[cfg(test)]
 mod tests;
 
-pub use history::History;
+pub use history::{CycleChanges, History};
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

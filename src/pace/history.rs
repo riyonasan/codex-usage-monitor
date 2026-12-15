@@ -1,5 +1,5 @@
 use super::*;
-use crate::models::UsageData;
+use crate::models::{CodexAccount, UsageData};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -10,10 +10,28 @@ const RESET_DROP: f64 = 5.0;
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct History {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<CodexAccount>,
     // Keep the old top-level "samples" array readable in both directions.
     #[serde(flatten)]
     weekly: Series,
     session: Series,
+}
+
+// New deadlines already rotate alert keys. Explicit invalidation is
+// necessary when the owner or cycle changes without a new deadline.
+#[derive(Default, Debug)]
+pub struct CycleChanges {
+    pub account: bool,
+    pub session: bool,
+    pub weekly: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum SeriesChange {
+    Unchanged,
+    Recorded,
+    EarlyReset,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -52,21 +70,48 @@ impl History {
 
     // Called once per successful poll, never from the paint or countdown path.
     // Return a byte buffer so the worker can finish the disk I/O outside the UI lock.
-    pub fn observe(&mut self, usage: &mut UsageData) -> (Snapshot, Option<Vec<u8>>) {
-        let (session, changed_session) =
+    pub fn observe(&mut self, usage: &mut UsageData) -> (Snapshot, Option<Vec<u8>>, CycleChanges) {
+        // An earlier deadline is legitimate for a different account. Check
+        // ownership before applying the same-account stale response filter.
+        let mut cycles = CycleChanges::default();
+        let mut account_dirty = false;
+        if let Some(account) = usage.codex_account {
+            account_dirty = self.account != Some(account);
+            cycles.account = match self.account {
+                Some(previous) => previous != account,
+                None => {
+                    // Legacy histories have no owner. Keep compatible rows,
+                    // but never let an incompatible future deadline mask a
+                    // fresh reading when binding them for the first time.
+                    self.session.incompatible(usage.session, usage.observed_at)
+                        || self.weekly.incompatible(usage.weekly, usage.observed_at)
+                }
+            };
+            if cycles.account {
+                *self = Self::default();
+            }
+            self.account = Some(account);
+        }
+
+        let (session, session_change) =
             self.session
                 .observe(Window::Session, usage.session, usage.observed_at);
-        let (weekly, changed_weekly) =
+        let (weekly, weekly_change) =
             self.weekly
                 .observe(Window::Weekly, usage.weekly, usage.observed_at);
+        cycles.session = cycles.account || session_change == SeriesChange::EarlyReset;
+        cycles.weekly = cycles.account || weekly_change == SeriesChange::EarlyReset;
         usage.session = session.section;
         usage.weekly = weekly.section;
-        let bytes = if changed_session || changed_weekly {
+        let bytes = if account_dirty
+            || session_change != SeriesChange::Unchanged
+            || weekly_change != SeriesChange::Unchanged
+        {
             serde_json::to_vec(self).ok()
         } else {
             None
         };
-        (Snapshot { session, weekly }, bytes)
+        (Snapshot { session, weekly }, bytes, cycles)
     }
 
     pub fn save(bytes: &[u8]) {
@@ -109,14 +154,25 @@ impl Series {
             .map_or(reset, |s| s.reset)
     }
 
+    fn incompatible(&self, section: UsageSection, at: SystemTime) -> bool {
+        let (Some(last), Some(now), Some(reset)) = (
+            self.samples.last(),
+            seconds(at),
+            section.resets_at.and_then(seconds),
+        ) else {
+            return false;
+        };
+        now > last.timestamp && reset > now && reset < last.reset - RESET_JITTER as i64
+    }
+
     fn observe(
         &mut self,
         window: Window,
         section: UsageSection,
         at: SystemTime,
-    ) -> (Assessment, bool) {
+    ) -> (Assessment, SeriesChange) {
         let Some(used) = section.percentage.filter(|v| (0.0..=100.0).contains(v)) else {
-            return (Assessment::default(), false);
+            return (Assessment::default(), SeriesChange::Unchanged);
         };
         let pending = |basis| {
             (
@@ -130,7 +186,7 @@ impl Series {
                     basis,
                     ..Assessment::default()
                 },
-                false,
+                SeriesChange::Unchanged,
             )
         };
         let Some(timestamp) = seconds(at) else {
@@ -148,20 +204,20 @@ impl Series {
                 let mut previous = assess(window, &self.samples, self.level == Level::Surplus);
                 previous.level = self.level;
                 previous.easing = self.easing_to.is_some();
-                return (previous, false);
+                return (previous, SeriesChange::Unchanged);
             }
         }
         let reset = self.accepted_deadline(reset);
         if reset <= timestamp {
-            let (mut expired, _) = pending(Basis::Expired);
+            let (mut expired, ..) = pending(Basis::Expired);
             expired.section.resets_at = time(reset);
-            return (expired, false);
+            return (expired, SeriesChange::Unchanged);
         }
         if reset - timestamp > window.period() + RESET_JITTER as i64 {
             return pending(Basis::UnknownReset);
         }
 
-        self.insert(
+        let change = self.insert(
             window,
             Sample {
                 timestamp,
@@ -173,7 +229,7 @@ impl Series {
         self.update_level(result.level);
         result.level = self.level;
         result.easing = self.easing_to.is_some();
-        (result, true)
+        (result, change)
     }
 
     fn update_level(&mut self, next: Level) {
@@ -192,13 +248,14 @@ impl Series {
         }
     }
 
-    fn insert(&mut self, window: Window, mut sample: Sample) {
+    fn insert(&mut self, window: Window, mut sample: Sample) -> SeriesChange {
+        let mut change = SeriesChange::Recorded;
         if let Some(last) = self.samples.last().copied() {
             if sample.timestamp <= last.timestamp
                 || (sample.reset < last.reset - RESET_JITTER as i64
                     && last.reset > sample.timestamp)
             {
-                return;
+                return SeriesChange::Unchanged;
             }
             sample.reset = self.accepted_deadline(sample.reset);
             if sample.reset != last.reset
@@ -207,6 +264,9 @@ impl Series {
                     .iter()
                     .any(|s| s.used - sample.used >= RESET_DROP)
             {
+                if sample.reset == last.reset {
+                    change = SeriesChange::EarlyReset;
+                }
                 *self = Self::default();
             }
         }
@@ -230,6 +290,7 @@ impl Series {
             .saturating_sub(1)
             .max(self.samples.len().saturating_sub(limit));
         self.samples.drain(..remove);
+        change
     }
 }
 

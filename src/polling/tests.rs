@@ -32,6 +32,7 @@ fn sample(at: Clock, reset: SystemTime) -> UsageData {
         session: UsageSection::new(Some(30.0), Some(reset)),
         weekly: UsageSection::default(),
         retry_error: None,
+        codex_account: None,
         observed_at: at.wall,
     }
 }
@@ -508,4 +509,55 @@ fn earlier_deadline_jitter_does_not_flicker_or_trigger_before_the_accepted_reset
             Some(Duration::from_secs(605 - offset))
         );
     }
+}
+
+#[test]
+fn switching_accounts_accepts_earlier_deadlines_and_resets_only_codex_retry_state() {
+    use crate::models::CodexAccount;
+    use crate::pace::{Basis, Level};
+    let (mut c, mut data, now) = (Controller::default(), AppUsageData::default(), clock());
+    let cfg = config();
+    let mut old = sample(now, now.after(4 * 3600).wall);
+    old.session.percentage = Some(100.);
+    old.weekly = UsageSection::new(Some(20.), Some(now.after(5 * 86400).wall));
+    old.codex_account = CodexAccount::from_id(Some("example-account-a"));
+    let startup = c.begin(cfg, Trigger::Startup, now).unwrap();
+    let initial = complete(&mut c, startup, now, &mut data, Ok(old));
+    assert_eq!(initial.snapshot.unwrap().session.level, Level::Warning);
+    for service in &mut c.services {
+        for window in &mut service.windows {
+            window.attempts = MAX_FAST;
+        }
+    }
+
+    let at = now.after(60);
+    let mut new = sample(at, at.after(300).wall);
+    new.codex_account = CodexAccount::from_id(Some("example-account-b"));
+    new.weekly = UsageSection::new(Some(85.), Some(at.after(3 * 86400).wall));
+    let job = c.begin(cfg, Trigger::Manual, at).unwrap();
+    let changes = complete(&mut c, job, at, &mut data, Ok(new));
+    assert!(changes.codex_cycles.account);
+    assert_eq!(data.codex.unwrap().weekly.remaining(), Some(15.));
+    assert_eq!(data.codex.unwrap().session.remaining(), Some(70.));
+    let snapshot = changes.snapshot.unwrap();
+    assert_eq!(snapshot.session.level, Level::Normal);
+    assert_eq!(snapshot.weekly.basis, Basis::FirstDay);
+    assert_eq!(c.next_delay(cfg, at), Some(Duration::from_secs(305)));
+    for provider in Provider::ALL {
+        let expected = if provider == Provider::Codex {
+            0
+        } else {
+            MAX_FAST
+        };
+        for window in &c.services[provider as usize].windows {
+            assert_eq!(window.attempts, expected);
+        }
+    }
+
+    c.services[Provider::Codex as usize].windows[0].attempts = 3;
+    new.observed_at = at.after(60).wall;
+    let job = c.begin(cfg, Trigger::Manual, at.after(60)).unwrap();
+    let same = complete(&mut c, job, at.after(60), &mut data, Ok(new));
+    assert!(!same.codex_cycles.account);
+    assert_eq!(c.services[Provider::Codex as usize].windows[0].attempts, 3);
 }

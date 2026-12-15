@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 
 use crate::diagnose;
 use crate::localization::Strings;
-use crate::models::{UsageData, UsageSection};
+use crate::models::{CodexAccount, UsageData, UsageSection};
 use crate::native_interop;
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -894,12 +894,18 @@ fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData,
         }
     };
 
-    codex_usage_from_response(response).ok_or(PollError::NoWindows)
+    codex_usage_from_response(response, account_id).ok_or(PollError::NoWindows)
 }
 
-fn codex_usage_from_response(response: CodexUsageResponse) -> Option<UsageData> {
+fn codex_usage_from_response(
+    response: CodexUsageResponse,
+    account_id: Option<&str>,
+) -> Option<UsageData> {
     let details = response.rate_limit?;
-    let mut data = UsageData::default();
+    let mut data = UsageData {
+        codex_account: CodexAccount::from_id(account_id),
+        ..UsageData::default()
+    };
     let primary = details.primary_window.as_ref();
     let secondary = details.secondary_window.as_ref();
     for window in [primary, secondary].into_iter().flatten() {
@@ -1869,6 +1875,32 @@ mod tests {
     }
 
     #[test]
+    fn codex_account_scope_follows_the_requested_account_not_the_login_token() {
+        let parse = |account_id: &str, token: &str| {
+            let auth: CodexAuthFile = serde_json::from_value(serde_json::json!({
+                "tokens": {"account_id":account_id, "access_token":token}
+            }))
+            .unwrap();
+            let creds = auth.tokens.unwrap();
+            let response = serde_json::from_value(serde_json::json!({
+                "rate_limit":{"primary_window":{"used_percent":20}}
+            }))
+            .unwrap();
+            codex_usage_from_response(response, creds.account_id.as_deref())
+                .unwrap()
+                .codex_account
+        };
+        let a = parse("example-account-a", "first");
+        assert!(a.is_some());
+        assert_eq!(a, parse("example-account-a", "refreshed"));
+        assert_ne!(a, parse("example-account-b", "first"));
+        assert_eq!(parse("   ", "first"), None);
+        assert_eq!(CodexAccount::from_id(None), None);
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(!json.contains("example-account-a") && !json.contains("first"));
+    }
+
+    #[test]
     fn codex_weekly_only_window_is_not_misreported_as_session_usage() {
         let response: CodexUsageResponse = serde_json::from_str(
             r#"{
@@ -1884,7 +1916,8 @@ mod tests {
         )
         .expect("weekly-only response should deserialize");
 
-        let usage = codex_usage_from_response(response).expect("rate limit should be available");
+        let usage =
+            codex_usage_from_response(response, None).expect("rate limit should be available");
 
         assert_eq!(usage.session.percentage, None);
         assert!(usage.session.resets_at.is_none());
@@ -1894,7 +1927,8 @@ mod tests {
 
     #[test]
     fn invalid_windows_never_create_a_full_quota_or_mask_a_valid_zero() {
-        let decode = |value| codex_usage_from_response(serde_json::from_value(value).unwrap());
+        let decode =
+            |value| codex_usage_from_response(serde_json::from_value(value).unwrap(), None);
         for used in [
             serde_json::json!(-1),
             serde_json::json!(101),
@@ -1946,7 +1980,8 @@ mod tests {
         )
         .expect("legacy response should deserialize");
 
-        let usage = codex_usage_from_response(response).expect("rate limit should be available");
+        let usage =
+            codex_usage_from_response(response, None).expect("rate limit should be available");
 
         assert_eq!(usage.session.percentage, Some(18.0));
         assert_eq!(usage.weekly.percentage, Some(33.0));

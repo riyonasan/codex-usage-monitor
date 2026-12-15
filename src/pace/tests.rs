@@ -26,6 +26,7 @@ fn usage(offset: i64, used: f64, reset: i64) -> UsageData {
         session: section(used, reset),
         weekly: UsageSection::default(),
         retry_error: None,
+        codex_account: None,
     }
 }
 
@@ -48,7 +49,7 @@ fn five_hour_distinguishes_idle_and_burst_at_identical_remaining_quota() {
                     if minute < 0 { start } else { 50.0 },
                     2 * HOUR,
                 );
-                (snapshot, _) = history.observe(&mut data);
+                (snapshot, _, _) = history.observe(&mut data);
             }
             let a = snapshot.session;
             assert_eq!(a.section.remaining(), Some(50.0));
@@ -106,7 +107,7 @@ fn irregular_samples_interpolate_only_inside_covered_intervals() {
 fn age_can_only_suspend_a_frozen_forecast_until_the_next_observation() {
     let mut h = History::default();
     let mut data = usage(0, 90.0, 45 * MINUTE);
-    let (s, _) = h.observe(&mut data);
+    let (s, ..) = h.observe(&mut data);
     assert_eq!(s.session.level, Warning);
     assert_eq!(
         s.at(time(NOW + 15 * MINUTE).unwrap(), POLL).session,
@@ -311,7 +312,7 @@ fn both_buckets_prioritize_exhaustion_over_history_but_never_past_reset() {
     for at in [-HOUR, 0] {
         let mut data = usage(at, 100.0, 3600);
         data.weekly = section(100.0, 3600);
-        let (s, _) = history.observe(&mut data);
+        let (s, ..) = history.observe(&mut data);
         for assessment in [s.session, s.weekly] {
             assert_eq!(
                 (assessment.level, assessment.basis),
@@ -327,7 +328,7 @@ fn both_buckets_prioritize_exhaustion_over_history_but_never_past_reset() {
     }
     let mut data = usage(60, 100.0, 3600);
     data.session.resets_at = None;
-    let (s, bytes) = history.observe(&mut data);
+    let (s, bytes, ..) = history.observe(&mut data);
     assert!(bytes.is_none());
     assert_eq!(s.session.basis, Basis::UnknownReset);
     assert_eq!(s.session.section.remaining(), Some(0.0));
@@ -345,13 +346,13 @@ fn repeated_samples_cannot_release_a_warning_and_a_new_cycle_does_not_inherit_it
     let mut first = usage(-1800, 90.0, HOUR);
     assert_eq!(h.observe(&mut first).0.session.level, Warning);
     let mut next = usage(-900, 90.0, HOUR);
-    let (snapshot, bytes) = h.observe(&mut next);
+    let (snapshot, bytes, ..) = h.observe(&mut next);
     assert_eq!(snapshot.session.level, Warning);
     assert!(snapshot.session.easing);
     let mut restarted = History::decode(&bytes.unwrap(), time(NOW).unwrap()).unwrap();
     for offset in [-900, -1000] {
         let mut repeated = usage(offset, 99.0, HOUR);
-        let (s, bytes) = restarted.observe(&mut repeated);
+        let (s, bytes, ..) = restarted.observe(&mut repeated);
         assert!(bytes.is_none());
         assert_eq!(s.session, snapshot.session);
         assert_eq!(repeated.session.percentage, Some(90.0));
@@ -374,7 +375,7 @@ fn old_weekly_rows_migrate_independently_of_missing_session_and_survive_restart(
     let mut h = History::decode(legacy.to_string().as_bytes(), time(NOW).unwrap()).unwrap();
     let mut data = usage(0, 25.0, 2 * HOUR);
     data.weekly = section(36.0, 3 * DAY);
-    let (s, bytes) = h.observe(&mut data);
+    let (s, bytes, ..) = h.observe(&mut data);
     close(s.weekly.forecast, 8.0);
     assert_eq!(s.weekly.level, Surplus);
     let bytes = bytes.unwrap();
@@ -385,11 +386,11 @@ fn old_weekly_rows_migrate_independently_of_missing_session_and_survive_restart(
     let mut no_session = usage(900, 0.0, 2 * HOUR);
     no_session.session = UsageSection::default();
     no_session.weekly = data.weekly;
-    let (s, _) = h.observe(&mut no_session);
+    let (s, ..) = h.observe(&mut no_session);
     assert_eq!(s.session.basis, Basis::Missing);
     assert_eq!(s.weekly.level, Surplus);
     let mut no_week = usage(HOUR, 25.0, 2 * HOUR);
-    let (s, _) = h.observe(&mut no_week);
+    let (s, ..) = h.observe(&mut no_week);
     assert_eq!(s.session.level, Surplus);
     assert_eq!(s.weekly.basis, Basis::Missing);
 }
@@ -692,11 +693,11 @@ fn blue_needs_fast_pace_margin_and_retains_exactly_fifteen_points() {
 #[test]
 fn reset_jitter_after_expiry_cannot_erase_the_last_accepted_observation() {
     let mut h = History::default();
-    let (initial, bytes) = h.observe(&mut usage(-2700, 90., 0));
+    let (initial, bytes, ..) = h.observe(&mut usage(-2700, 90., 0));
     assert_eq!(initial.session.level, Warning);
     let at = time(NOW + 10).unwrap();
     let mut h = History::decode(&bytes.unwrap(), at).unwrap();
-    let (late, bytes) = h.observe(&mut usage(10, 90., 80));
+    let (late, bytes, ..) = h.observe(&mut usage(10, 90., 80));
     assert!(bytes.is_none());
     assert_eq!(late.session.basis, Basis::Expired);
     assert_eq!(late.at(at, POLL).session.section.remaining(), None);
@@ -704,9 +705,95 @@ fn reset_jitter_after_expiry_cannot_erase_the_last_accepted_observation() {
         h.observe(&mut usage(-2700, 90., 0)).0.session.level,
         Warning
     );
-    let (next, _) = h.observe(&mut usage(20, 0., 5 * HOUR));
+    let (next, ..) = h.observe(&mut usage(20, 0., 5 * HOUR));
     assert_eq!(
         (next.session.level, next.session.basis),
         (Normal, Basis::Provisional)
     );
+}
+
+#[test]
+fn weekly_accounts_with_different_deadlines_do_not_share_history_after_restart() {
+    use crate::models::CodexAccount;
+    let a = CodexAccount::from_id(Some("example-account-a"));
+    let b = CodexAccount::from_id(Some("example-account-b"));
+    let mut history = History::default();
+    let data = |at, owner, used, reset| UsageData {
+        codex_account: owner,
+        observed_at: time(NOW + at).unwrap(),
+        weekly: section(used, reset),
+        ..UsageData::default()
+    };
+    let mut first = data(-DAY, a, 12., 5 * DAY);
+    first.session = section(100., -DAY + HOUR);
+    let (_, saved, _) = history.observe(&mut first);
+    let saved = saved.unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("example-account-a"));
+
+    let mut same = History::decode(&saved, time(NOW).unwrap()).unwrap();
+    let (snapshot, bytes, changes) = same.observe(&mut data(0, a, 20., 5 * DAY));
+    assert!(!changes.account);
+    close(snapshot.weekly.forecast, 8.);
+    let mut history = History::decode(&bytes.unwrap(), time(NOW + 60).unwrap()).unwrap();
+    let mut switched = data(60, b, 85., 3 * DAY);
+    let (snapshot, bytes, changes) = history.observe(&mut switched);
+    assert!(changes.account && changes.session && changes.weekly);
+    assert_eq!(switched.weekly.remaining(), Some(15.));
+    assert_eq!(snapshot.weekly.section, switched.weekly);
+    assert_eq!(
+        (snapshot.weekly.basis, snapshot.weekly.level),
+        (Basis::FirstDay, Pending)
+    );
+    assert_eq!(snapshot.weekly.forecast, None);
+    assert_eq!(snapshot.session.basis, Basis::Missing);
+    let saved: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+    assert_eq!(saved["samples"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["session"]["samples"].as_array().unwrap().len(), 0);
+    assert!(!saved.to_string().contains("example-account-b"));
+}
+
+#[test]
+fn a_legacy_history_binds_only_compatible_deadlines_and_never_stores_a_raw_id() {
+    let legacy = serde_json::json!({"samples": points(5 * DAY, &[(-DAY, 10.), (-HOUR, 20.)])});
+    for (reset, used, expected, changed) in
+        [(5 * DAY, 21., Some(11.), false), (3 * DAY, 85., None, true)]
+    {
+        let mut h =
+            History::decode(&serde_json::to_vec(&legacy).unwrap(), time(NOW).unwrap()).unwrap();
+        let mut data = UsageData {
+            weekly: section(used, reset),
+            codex_account: crate::models::CodexAccount::from_id(Some("legacy-account")),
+            observed_at: time(NOW).unwrap(),
+            ..UsageData::default()
+        };
+        let (s, bytes, cycles) = h.observe(&mut data);
+        assert_eq!(cycles.account, changed);
+        assert_eq!(s.weekly.section.percentage, Some(used));
+        assert_eq!(s.weekly.forecast, expected);
+        assert!(!String::from_utf8_lossy(&bytes.unwrap()).contains("legacy-account"));
+    }
+}
+
+#[test]
+fn same_deadline_drop_retires_only_the_affected_cycle() {
+    let mut history = History::default();
+    let mut first = usage(-900, 90., HOUR);
+    first.weekly = section(20., 3 * DAY);
+    history.observe(&mut first);
+    let mut next = usage(0, 5., HOUR);
+    next.weekly = section(21., 3 * DAY);
+    let (_, _, cycles) = history.observe(&mut next);
+    assert!(!cycles.account && cycles.session && !cycles.weekly);
+}
+
+#[test]
+fn resolving_a_new_cycles_missing_deadline_keeps_its_pending_alert_keys() {
+    let mut h = History::default();
+    h.observe(&mut usage(-HOUR, 95., -30));
+    let mut unknown = usage(0, 82., HOUR);
+    unknown.session.resets_at = None;
+    assert!(!h.observe(&mut unknown).2.session);
+    let (snapshot, _, changes) = h.observe(&mut usage(60, 83., HOUR));
+    assert!(!changes.session);
+    assert_eq!(snapshot.session.forecast, None);
 }

@@ -37,8 +37,28 @@ pub enum PollError {
     NoWindows,
 }
 
+// Only a stable, purpose-specific digest crosses the provider boundary.
+// Rotating access tokens must never become identifiers or enter local state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodexAccount([u8; 32]);
+
+impl CodexAccount {
+    pub fn from_id(id: Option<&str>) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let id = id?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"codex-usage/account/v1\0");
+        hash.update(id.as_bytes());
+        Some(Self(hash.finalize().into()))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct UsageData {
+    pub codex_account: Option<CodexAccount>,
     pub session: UsageSection,
     pub weekly: UsageSection,
     pub observed_at: SystemTime,
@@ -49,6 +69,7 @@ pub struct UsageData {
 impl Default for UsageData {
     fn default() -> Self {
         Self {
+            codex_account: None,
             session: UsageSection::default(),
             weekly: UsageSection::default(),
             observed_at: SystemTime::now(),

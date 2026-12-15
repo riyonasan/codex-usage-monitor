@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::models::{AppUsageData, UsageData};
-use crate::pace::{History, Snapshot, RESET_JITTER};
+use crate::pace::{CycleChanges, History, Snapshot, RESET_JITTER};
 use crate::poller::{self, CredentialWatchMode, CredentialWatchSnapshot, PollError, Provider};
 
 #[cfg(test)]
@@ -205,6 +205,7 @@ pub struct Completed {
 pub struct Changes {
     pub fresh: AppUsageData,
     pub snapshot: Option<Snapshot>,
+    pub codex_cycles: CycleChanges,
     pub history_bytes: Option<Vec<u8>>,
     pub notify: Vec<Provider>,
     pub changed: bool,
@@ -329,7 +330,11 @@ impl Controller {
             // Normalize Codex deadlines once, after generation validation and
             // before they can reach the retry budget, notifications or UI.
             if let (Provider::Codex, Reply::Data(usage)) = (provider, &mut reply) {
-                let (snapshot, bytes) = self.history.observe(usage);
+                let (snapshot, bytes, cycles) = self.history.observe(usage);
+                if cycles.account {
+                    self.services[provider as usize] = Service::default();
+                }
+                changes.codex_cycles = cycles;
                 changes.snapshot = Some(snapshot);
                 changes.history_bytes = bytes;
             }

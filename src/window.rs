@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::diagnose;
 use crate::localization::{self, LanguageId, Strings};
-use crate::models::AppUsageData;
+use crate::models::{AppUsageData, CodexAccount};
 use crate::native_interop::{
     self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_UPDATE_CHECK, WM_APP_TRAY, WM_APP_USAGE_UPDATED,
 };
@@ -84,6 +84,7 @@ struct AppState {
     show_weekly_window: bool,
     alert_threshold_percent: u8,
     notified_quota_windows: BTreeSet<String>,
+    codex_alert_account: Option<CodexAccount>,
 
     data: Option<AppUsageData>,
     pace_snapshot: pace::Snapshot,
@@ -415,6 +416,8 @@ struct SettingsFile {
     alert_threshold_percent: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notified_quota_windows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_alert_account: Option<CodexAccount>,
 }
 
 impl Default for SettingsFile {
@@ -435,6 +438,7 @@ impl Default for SettingsFile {
             show_weekly_window: true,
             alert_threshold_percent: 0,
             notified_quota_windows: Vec::new(),
+            codex_alert_account: None,
         }
     }
 }
@@ -584,6 +588,11 @@ fn save_state_settings() {
             show_weekly_window: s.show_weekly_window,
             alert_threshold_percent: s.alert_threshold_percent,
             notified_quota_windows: s.notified_quota_windows.iter().cloned().collect(),
+            codex_alert_account: s.codex_alert_account.filter(|_| {
+                s.notified_quota_windows
+                    .iter()
+                    .any(|key| key.starts_with("codex:"))
+            }),
         });
     }
 }
@@ -635,6 +644,24 @@ struct QuotaAlert {
     kind: tray_icon::TrayIconKind,
     title: String,
     message: String,
+}
+
+// Settings and history may be restored independently. Bind saved alerts
+// to the same digest and also retire an early reset with an unchanged date.
+fn update_codex_alert_scope(
+    notified: &mut BTreeSet<String>,
+    owner: &mut Option<CodexAccount>,
+    account: Option<CodexAccount>,
+    cycles: &pace::CycleChanges,
+) {
+    let switched = account.zip(*owner).is_some_and(|(new, old)| new != old);
+    if account.is_some() {
+        *owner = account;
+    }
+    notified.retain(|key| {
+        !((switched || cycles.session) && key.starts_with("codex:session:")
+            || (switched || cycles.weekly) && key.starts_with("codex:weekly:"))
+    });
 }
 
 fn collect_low_quota_alerts(state: &mut AppState, data: &AppUsageData) -> Vec<QuotaAlert> {
@@ -1946,6 +1973,7 @@ pub fn run() {
                 show_weekly_window: settings.show_weekly_window,
                 alert_threshold_percent: settings.alert_threshold_percent,
                 notified_quota_windows: settings.notified_quota_windows.into_iter().collect(),
+                codex_alert_account: settings.codex_alert_account,
                 data: None,
                 pace_snapshot: pace::Snapshot::default(),
                 poll_interval_ms: settings.poll_interval_ms,
@@ -2711,8 +2739,21 @@ fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
         s.data = Some(data);
         refresh_usage_texts(s);
         let previous_notifications = s.notified_quota_windows.clone();
+        let previous_owner = s.codex_alert_account;
+        if let Some(codex) = changes.fresh.codex {
+            update_codex_alert_scope(
+                &mut s.notified_quota_windows,
+                &mut s.codex_alert_account,
+                codex.codex_account,
+                &changes.codex_cycles,
+            );
+        }
         let alerts = collect_low_quota_alerts(s, &changes.fresh);
-        let notifications_changed = previous_notifications != s.notified_quota_windows;
+        let notifications_changed = previous_notifications != s.notified_quota_windows
+            || (previous_owner != s.codex_alert_account
+                && s.notified_quota_windows
+                    .iter()
+                    .any(|key| key.starts_with("codex:")));
         let strings = s.language.strings();
         let auth_notifications = changes
             .notify
@@ -4857,6 +4898,56 @@ mod tests {
             UNIX_EPOCH,
         );
         !alerts.is_empty()
+    }
+
+    #[test]
+    fn a_new_codex_account_retires_only_its_own_alerts_even_without_history() {
+        let original = SettingsFile {
+            alert_threshold_percent: 20,
+            codex_alert_account: CodexAccount::from_id(Some("example-account-a")),
+            notified_quota_windows: vec![
+                "codex:session:3000:20".into(),
+                "codex:weekly:7000:10".into(),
+                "claude:session:3000:20".into(),
+                "antigravity:weekly:7000:10".into(),
+            ],
+            ..SettingsFile::default()
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        assert!(!json.contains("example-account-a"));
+        let saved: SettingsFile = serde_json::from_str(&json).unwrap();
+        let mut notified = saved.notified_quota_windows.into_iter().collect();
+        let mut owner = saved.codex_alert_account;
+        for account in [None, original.codex_alert_account] {
+            update_codex_alert_scope(
+                &mut notified,
+                &mut owner,
+                account,
+                &pace::CycleChanges::default(),
+            );
+            assert!(!notify_session(&mut notified, 20, 5., Some(3000)));
+            assert_eq!(notified.len(), 4);
+        }
+        let next = CodexAccount::from_id(Some("example-account-b"));
+        update_codex_alert_scope(
+            &mut notified,
+            &mut owner,
+            next,
+            &pace::CycleChanges::default(),
+        );
+        assert_eq!(owner, next);
+        assert_eq!(notified.len(), 2);
+        assert!(notified.contains("claude:session:3000:20"));
+        assert!(notified.contains("antigravity:weekly:7000:10"));
+        assert!(notify_session(&mut notified, 20, 5., Some(3000)));
+        notified.insert("codex:weekly:7000:20".into());
+        let cycle = pace::CycleChanges {
+            session: true,
+            ..Default::default()
+        };
+        update_codex_alert_scope(&mut notified, &mut owner, next, &cycle);
+        assert!(notified.contains("codex:weekly:7000:20"));
+        assert!(notify_session(&mut notified, 20, 5., Some(3000)));
     }
 
     #[test]
