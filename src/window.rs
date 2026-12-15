@@ -28,13 +28,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::diagnose;
 use crate::localization::{self, LanguageId, Strings};
-use crate::models::AppUsageData;
+use crate::models::{AppUsageData, CodexAccount, UsageWindowKind};
 use crate::native_interop::{
-    self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_RESET_POLL, TIMER_UPDATE_CHECK, WM_APP_TRAY,
-    WM_APP_USAGE_UPDATED,
+    self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_UPDATE_CHECK, WM_APP_TRAY, WM_APP_USAGE_UPDATED,
 };
 use crate::pace;
-use crate::poller;
+use crate::poller::{self, Provider};
+use crate::polling::{self, Clock, Trigger};
 use crate::theme;
 use crate::tray_icon;
 use crate::updater::{self, InstallChannel, ReleaseDescriptor, UpdateCheckResult};
@@ -66,17 +66,15 @@ struct AppState {
     language: LanguageId,
     install_channel: InstallChannel,
 
-    session_percent: f64,
+    session_percent: Option<f64>,
     session_text: String,
-    weekly_percent: f64,
+    weekly_percent: Option<f64>,
     weekly_text: String,
-    codex_session_percent: f64,
     codex_session_text: String,
-    codex_weekly_percent: f64,
     codex_weekly_text: String,
-    antigravity_session_percent: f64,
+    antigravity_session_percent: Option<f64>,
     antigravity_session_text: String,
-    antigravity_weekly_percent: f64,
+    antigravity_weekly_percent: Option<f64>,
     antigravity_weekly_text: String,
     claude_code_available: bool,
     show_claude_code: bool,
@@ -86,17 +84,14 @@ struct AppState {
     show_weekly_window: bool,
     alert_threshold_percent: u8,
     notified_quota_windows: BTreeSet<String>,
+    codex_alert_account: Option<CodexAccount>,
 
     data: Option<AppUsageData>,
-    pace_history: pace::History,
+    pace_snapshot: pace::Snapshot,
 
     poll_interval_ms: u32,
-    retry_count: u32,
-    force_notify_auth_error: bool,
-    auth_error_paused_polling: bool,
-    auth_watch_mode: poller::CredentialWatchMode,
-    auth_watch_snapshot: poller::CredentialWatchSnapshot,
-    last_poll_ok: bool,
+    allow_model_calls: bool,
+    polling: polling::Controller,
     update_status: UpdateStatus,
     last_update_check_unix: Option<u64>,
 
@@ -120,8 +115,6 @@ enum UpdateStatus {
     Available(ReleaseDescriptor),
 }
 
-const RETRY_BASE_MS: u32 = 30_000; // 30 seconds
-
 const POLL_1_MIN: u32 = 60_000;
 const POLL_5_MIN: u32 = 300_000;
 const POLL_15_MIN: u32 = 900_000;
@@ -136,6 +129,7 @@ const IDM_START_WITH_WINDOWS: u16 = 20;
 const IDM_RESET_POSITION: u16 = 30;
 const IDM_VERSION_ACTION: u16 = 31;
 const IDM_PACE_DETAILS: u16 = 32;
+const IDM_ALLOW_MODEL_CALLS: u16 = 33;
 const IDM_LANG_SYSTEM: u16 = 40;
 const IDM_LANG_ENGLISH: u16 = 41;
 const IDM_LANG_DUTCH: u16 = 42;
@@ -161,7 +155,7 @@ const IDM_MONITOR_BASE: u16 = 100;
 
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
-const WM_APP_RESTORE_TASKBAR_ORDER: u32 = WM_APP + 3;
+const WM_APP_RESTORE_TASKBAR_ORDER: u32 = WM_APP + 4;
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
@@ -400,6 +394,8 @@ struct SettingsFile {
     taskbar_monitor_id: Option<String>,
     #[serde(default = "default_poll_interval")]
     poll_interval_ms: u32,
+    #[serde(default)]
+    allow_model_calls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,6 +416,8 @@ struct SettingsFile {
     alert_threshold_percent: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notified_quota_windows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_alert_account: Option<CodexAccount>,
 }
 
 impl Default for SettingsFile {
@@ -429,6 +427,7 @@ impl Default for SettingsFile {
             taskbar_index: 0,
             taskbar_monitor_id: None,
             poll_interval_ms: default_poll_interval(),
+            allow_model_calls: false,
             language: None,
             last_update_check_unix: None,
             widget_visible: true,
@@ -439,6 +438,7 @@ impl Default for SettingsFile {
             show_weekly_window: true,
             alert_threshold_percent: 0,
             notified_quota_windows: Vec::new(),
+            codex_alert_account: None,
         }
     }
 }
@@ -467,42 +467,54 @@ fn default_show_usage_window() -> bool {
     true
 }
 
-fn load_settings(claude_code_available: bool) -> SettingsFile {
+fn load_settings() -> SettingsFile {
     let current_path = settings_path();
     let legacy_path = legacy_settings_path();
     let (settings, migrated) = load_settings_from_paths(&current_path, &legacy_path)
         .unwrap_or_else(|| (SettingsFile::default(), false));
     let settings = normalize_settings(settings);
-    let (settings, claude_auto_disabled) =
-        apply_claude_code_availability(settings, claude_code_available);
-    if migrated || claude_auto_disabled {
+    if migrated {
         save_settings(&settings);
-        if migrated {
-            diagnose::log(format!(
-                "migrated settings from {} to {}",
-                legacy_path.display(),
-                current_path.display()
-            ));
-        }
-        if claude_auto_disabled {
-            diagnose::log(
-                "disabled Claude Code monitoring because no CLI credentials are available",
-            );
-        }
+        diagnose::log(format!(
+            "migrated settings from {} to {}",
+            legacy_path.display(),
+            current_path.display()
+        ));
     }
     settings
 }
 
 fn apply_claude_code_availability(
-    mut settings: SettingsFile,
-    claude_code_available: bool,
-) -> (SettingsFile, bool) {
-    let disabled = settings.show_claude_code && !claude_code_available;
-    if disabled {
-        settings.show_claude_code = false;
-        settings = normalize_settings(settings);
+    show_claude: &mut bool,
+    show_codex: &mut bool,
+    show_antigravity: bool,
+    available: bool,
+) -> bool {
+    if !*show_claude || available {
+        return false;
     }
-    (settings, disabled)
+    *show_claude = false;
+    if !show_antigravity {
+        *show_codex = true;
+    }
+    true
+}
+
+// The CLI check can start WSL and wait on multiple distros. Never perform
+// this probe on the thread that owns the taskbar window.
+fn check_claude_availability() -> bool {
+    let available = poller::claude_code_credentials_available();
+    let mut state = lock_state();
+    let Some(s) = state.as_mut() else {
+        return false;
+    };
+    s.claude_code_available = available;
+    apply_claude_code_availability(
+        &mut s.show_claude_code,
+        &mut s.show_codex,
+        s.show_antigravity,
+        available,
+    )
 }
 
 fn load_settings_from_paths(
@@ -531,6 +543,15 @@ fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
     if !matches!(settings.alert_threshold_percent, 0 | 10 | 20 | 30) {
         settings.alert_threshold_percent = 0;
     }
+    // Prior versions stored provider:window:deadline. Attribute those
+    // notifications to the threshold saved with them before it can change.
+    if settings.alert_threshold_percent != 0 {
+        for key in &mut settings.notified_quota_windows {
+            if key.matches(':').count() == 2 {
+                *key = format!("{key}:{}", settings.alert_threshold_percent);
+            }
+        }
+    }
     settings.notified_quota_windows.sort();
     settings.notified_quota_windows.dedup();
     settings
@@ -554,6 +575,7 @@ fn save_state_settings() {
             taskbar_index: s.taskbar_index,
             taskbar_monitor_id: s.taskbar_monitor_id.clone(),
             poll_interval_ms: s.poll_interval_ms,
+            allow_model_calls: s.allow_model_calls,
             language: s
                 .language_override
                 .map(|language| language.code().to_string()),
@@ -566,6 +588,11 @@ fn save_state_settings() {
             show_weekly_window: s.show_weekly_window,
             alert_threshold_percent: s.alert_threshold_percent,
             notified_quota_windows: s.notified_quota_windows.iter().cloned().collect(),
+            codex_alert_account: s.codex_alert_account.filter(|_| {
+                s.notified_quota_windows
+                    .iter()
+                    .any(|key| key.starts_with("codex:"))
+            }),
         });
     }
 }
@@ -619,12 +646,29 @@ struct QuotaAlert {
     message: String,
 }
 
+// Settings and history may be restored independently. Bind saved alerts
+// to the same digest and also retire an early reset with an unchanged date.
+fn update_codex_alert_scope(
+    notified: &mut BTreeSet<String>,
+    owner: &mut Option<CodexAccount>,
+    account: Option<CodexAccount>,
+    cycles: &pace::CycleChanges,
+) {
+    let switched = account.zip(*owner).is_some_and(|(new, old)| new != old);
+    if account.is_some() {
+        *owner = account;
+    }
+    notified.retain(|key| {
+        !((switched || cycles.session) && key.starts_with("codex:session:")
+            || (switched || cycles.weekly) && key.starts_with("codex:weekly:"))
+    });
+}
+
 fn collect_low_quota_alerts(state: &mut AppState, data: &AppUsageData) -> Vec<QuotaAlert> {
     let threshold = state.alert_threshold_percent;
-    if threshold == 0 {
+    if threshold == 0 && state.notified_quota_windows.is_empty() {
         return Vec::new();
     }
-
     let strings = state.language.strings();
     let mut alerts = Vec::new();
     if state.show_claude_code {
@@ -695,9 +739,11 @@ fn append_provider_alerts(
         kind,
         provider_key,
         provider_label,
-        "session",
+        UsageWindowKind::Session,
         strings.session_window,
         &usage.session,
+        usage.observed_at,
+        SystemTime::now(),
     );
     append_quota_alert(
         alerts,
@@ -707,10 +753,84 @@ fn append_provider_alerts(
         kind,
         provider_key,
         provider_label,
-        "weekly",
+        UsageWindowKind::Weekly,
         strings.weekly_window,
         &usage.weekly,
+        usage.observed_at,
+        SystemTime::now(),
     );
+}
+
+// Keep the observation time with each undated notification. A deadline
+// received after sleep can belong to a different cycle even when the
+// balance stayed low. Promote only thresholds still in the current window.
+fn record_quota_alert(
+    notified: &mut BTreeSet<String>,
+    prefix: &str,
+    deadline: Option<u64>,
+    observed: u64,
+    period: u64,
+    trigger: Option<u8>,
+) -> bool {
+    let current = deadline.or_else(|| {
+        notified.iter().find_map(|key| {
+            let (reset, _) = key.strip_prefix(prefix)?.split_once(':')?;
+            reset.parse::<u64>().ok().filter(|&t| t > observed)
+        })
+    });
+    let mut pending = trigger;
+    let mut promoted = Vec::new();
+    notified.retain(|key| {
+        let Some(suffix) = key.strip_prefix(prefix) else {
+            return true;
+        };
+        let Some((stamp, threshold)) = suffix.split_once(':') else {
+            return false;
+        };
+        let Ok(threshold) = threshold.parse::<u8>() else {
+            return false;
+        };
+        let keep = if let Ok(reset) = stamp.parse::<u64>() {
+            if Some(reset) != current {
+                return false;
+            }
+            true
+        } else {
+            // Pre-migration "unknown" entries have no timestamp. Bind them
+            // on the first compatible reading rather than notifying twice.
+            let at = stamp
+                .strip_prefix("unknown@")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(observed);
+            if observed.saturating_sub(at) >= period
+                || current
+                    .is_some_and(|reset| reset.saturating_sub(at) > period + pace::RESET_JITTER)
+            {
+                return false;
+            }
+            if let Some(reset) = current {
+                promoted.push(format!("{prefix}{reset}:{threshold}"));
+                false
+            } else if stamp == "unknown" {
+                promoted.push(format!("{prefix}unknown@{at}:{threshold}"));
+                false
+            } else {
+                true
+            }
+        };
+        if pending == Some(threshold) {
+            pending = None;
+        }
+        keep
+    });
+    notified.extend(promoted);
+    let Some(threshold) = pending else {
+        return false;
+    };
+    let stamp = current
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| format!("unknown@{observed}"));
+    notified.insert(format!("{prefix}{stamp}:{threshold}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -722,21 +842,47 @@ fn append_quota_alert(
     kind: tray_icon::TrayIconKind,
     provider_key: &str,
     provider_label: &str,
-    window_key: &str,
+    window: UsageWindowKind,
     window_label: &str,
     section: &crate::models::UsageSection,
+    observed_at: SystemTime,
+    now: SystemTime,
 ) {
+    let Some(remaining) = section.remaining() else {
+        return;
+    };
+    if section.resets_at.is_some_and(|deadline| deadline <= now) {
+        return;
+    }
+    let period = window.period() as u64;
+    let Ok(observed) = observed_at.duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    if now
+        .duration_since(observed_at)
+        .is_ok_and(|age| age.as_secs() >= period)
+    {
+        return;
+    }
+    let window_key = match window {
+        UsageWindowKind::Session => "session",
+        UsageWindowKind::Weekly => "weekly",
+    };
     let prefix = format!("{provider_key}:{window_key}:");
-    let reset_key = section
+    let deadline = section
         .resets_at
         .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-        .map(|value| value.as_secs().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let key = format!("{prefix}{reset_key}");
-    notified.retain(|existing| !existing.starts_with(&prefix) || existing == &key);
-
-    let remaining = poller::remaining_percentage(section.percentage).round() as u8;
-    if remaining > threshold || !notified.insert(key) {
+        .map(|value| value.as_secs());
+    let remaining = remaining.round() as u8;
+    let trigger = (threshold != 0 && remaining <= threshold).then_some(threshold);
+    if !record_quota_alert(
+        notified,
+        &prefix,
+        deadline,
+        observed.as_secs(),
+        period,
+        trigger,
+    ) {
         return;
     }
 
@@ -768,7 +914,7 @@ fn append_quota_alert(
 fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
     let state = lock_state();
     match state.as_ref() {
-        Some(s) if s.last_poll_ok => {
+        Some(s) if s.data.is_some() => {
             let mut services = Vec::new();
             let strings = s.language.strings();
             if s.show_claude_code {
@@ -1045,16 +1191,20 @@ fn schedule_auto_update_check(hwnd: HWND) {
 }
 
 fn refresh_usage_texts(state: &mut AppState) {
-    if !state.last_poll_ok {
-        return;
-    }
-
     let strings = state.language.strings();
     let show_remaining = state.language == LanguageId::SimplifiedChinese;
     let Some(data) = state.data.as_ref() else {
         return;
     };
 
+    let error_label = |provider| {
+        state
+            .polling
+            .error(provider)
+            .map(|error| poll_error_display_label(error, state.language))
+            .unwrap_or("--")
+            .to_string()
+    };
     if let Some(claude_code) = data.claude_code.as_ref() {
         state.session_text = poller::format_line(
             &claude_code.session,
@@ -1069,26 +1219,27 @@ fn refresh_usage_texts(state: &mut AppState) {
             poller::UsageWindowKind::Weekly,
         );
     } else if state.show_claude_code {
-        state.session_text = "!".to_string();
-        state.weekly_text = "!".to_string();
+        state.session_text = error_label(Provider::Claude);
+        state.weekly_text = state.session_text.clone();
     }
 
-    if let Some(codex) = data.codex.as_ref() {
+    if data.codex.is_some() {
+        let snapshot = state.codex_snapshot(SystemTime::now());
         state.codex_session_text = poller::format_line(
-            &codex.session,
+            &snapshot.session.section,
             strings,
             show_remaining,
             poller::UsageWindowKind::Session,
         );
         state.codex_weekly_text = poller::format_line(
-            &codex.weekly,
+            &snapshot.weekly.section,
             strings,
             show_remaining,
             poller::UsageWindowKind::Weekly,
         );
     } else if state.show_codex {
-        state.codex_session_text = "!".to_string();
-        state.codex_weekly_text = "!".to_string();
+        state.codex_session_text = error_label(Provider::Codex);
+        state.codex_weekly_text = state.codex_session_text.clone();
     }
 
     if let Some(antigravity) = data.antigravity.as_ref() {
@@ -1098,20 +1249,15 @@ fn refresh_usage_texts(state: &mut AppState) {
             show_remaining,
             poller::UsageWindowKind::Session,
         );
-        state.antigravity_weekly_text =
-            if antigravity.weekly.resets_at.is_none() && antigravity.weekly.percentage == 0.0 {
-                "--".to_string()
-            } else {
-                poller::format_line(
-                    &antigravity.weekly,
-                    strings,
-                    show_remaining,
-                    poller::UsageWindowKind::Weekly,
-                )
-            };
+        state.antigravity_weekly_text = poller::format_line(
+            &antigravity.weekly,
+            strings,
+            show_remaining,
+            poller::UsageWindowKind::Weekly,
+        );
     } else if state.show_antigravity {
-        state.antigravity_session_text = "!".to_string();
-        state.antigravity_weekly_text = "!".to_string();
+        state.antigravity_session_text = error_label(Provider::Antigravity);
+        state.antigravity_weekly_text = state.antigravity_session_text.clone();
     }
 }
 
@@ -1122,42 +1268,39 @@ fn set_window_title(hwnd: HWND, strings: Strings) {
     }
 }
 
-fn pace_details() -> String {
+impl AppState {
+    fn poll_config(&self) -> polling::Config {
+        polling::Config {
+            enabled: [
+                self.show_claude_code,
+                self.show_codex,
+                self.show_antigravity,
+            ],
+            interval: Duration::from_millis(self.poll_interval_ms.max(POLL_1_MIN) as u64),
+            allow_model_calls: self.allow_model_calls,
+        }
+    }
+
+    fn codex_snapshot(&self, now: SystemTime) -> pace::Snapshot {
+        if self.show_codex && self.data.as_ref().is_some_and(|data| data.codex.is_some()) {
+            self.pace_snapshot.at(now, self.poll_interval_ms)
+        } else {
+            pace::Snapshot::default()
+        }
+    }
+}
+
+fn pace_details() -> (String, String) {
     let state = lock_state();
     let Some(s) = state.as_ref() else {
-        return "--".into();
+        return ("Codex Usage".into(), "--".into());
     };
-    let ja = s.language == LanguageId::Japanese;
-    if !s.last_poll_ok {
-        return if ja {
-            "使用量を取得できていないため、ペース判定は保留中です。"
-        } else {
-            "Waiting for a successful usage refresh."
-        }
-        .into();
-    }
-    let Some(codex) = s.data.as_ref().and_then(|data| data.codex.as_ref()) else {
-        return if ja {
-            "Codexの使用量がありません。"
-        } else {
-            "No Codex usage available."
-        }
-        .into();
-    };
-    let assessment = s.pace_history.weekly(&codex.weekly, SystemTime::now());
-    let budget = assessment
-        .budget_per_day
-        .map(|n| format!("{n:.1}"))
-        .unwrap_or_else(|| "--".into());
-    let recent = assessment
-        .recent_per_day
-        .map(|n| format!("{n:.1}"))
-        .unwrap_or_else(|| "--".into());
-    if ja {
-        format!("7d 計画の目安\nこれから使える量：1日 {budget} ポイント\n最近の消費：1日 {recent} ポイント\n\n1ポイント＝残量100％→99％の消費です。\n直近最大3日（未使用の時間も含む）の平均と比較します。\n履歴24時間未満・リセット日時不明の場合、予測は保留します。\n\n5h：残り時間の割合に対して残量が少ないと黄色、75％未満で赤。\n7d：最近の消費が1日の目安を超えると黄色、1.25倍を超えると赤。\n通常色は安全の保証ではありません。利用予定によって結果は変わります。")
-    } else {
-        format!("7d planning guide\nAvailable budget: {budget} percentage points/day\nRecent consumption: {recent} points/day\n\nBased on up to 3 days, including idle time.\nPrediction needs 24 hours of history and a known reset time.\n\n5h: yellow below proportional remaining quota; red below 75% of it.\n7d: yellow above daily budget; red above 1.25 times budget.\nNormal color is not a guarantee; future usage can change.")
-    }
+    let strings = s.language.strings();
+    let now = SystemTime::now();
+    let details = s
+        .codex_snapshot(now)
+        .details(strings, now, format_precise_reset_time);
+    (format!("Codex Usage — {}", strings.pace.menu), details)
 }
 
 fn show_info_message(hwnd: HWND, title: &str, message: &str) {
@@ -1641,8 +1784,10 @@ fn usage_layout_widths(language: LanguageId) -> (i32, i32) {
     }
 }
 
-fn usage_percent_for_display(_language: LanguageId, used_percentage: f64) -> f64 {
-    poller::remaining_percentage(used_percentage)
+fn usage_percent_for_display(_language: LanguageId, used_percentage: Option<f64>) -> f64 {
+    used_percentage
+        .map(poller::remaining_percentage)
+        .unwrap_or_default()
 }
 
 fn total_widget_width_for(active_models: i32, language: LanguageId) -> i32 {
@@ -1690,6 +1835,17 @@ fn total_widget_width() -> i32 {
 
 fn claude_accent_color() -> Color {
     Color::from_hex("#D97757")
+}
+
+fn codex_pace_color(level: pace::Level, is_dark: bool) -> Option<Color> {
+    let (dark, light) = match level {
+        pace::Level::Normal => return None,
+        pace::Level::Pending => ("#ACACAC", "#606060"),
+        pace::Level::Surplus => ("#61BBFF", "#0052B5"),
+        pace::Level::Caution => ("#F2CC60", "#886200"),
+        pace::Level::Warning => ("#FF8585", "#B42318"),
+    };
+    Some(Color::from_hex(if is_dark { dark } else { light }))
 }
 
 fn codex_accent_color(is_dark: bool) -> Color {
@@ -1805,8 +1961,7 @@ pub fn run() {
             diagnose::log("RegisterClassExW returned 0");
         }
 
-        let claude_code_available = poller::claude_code_credentials_available();
-        let settings = load_settings(claude_code_available);
+        let settings = load_settings();
         let language_override = settings.language.as_deref().and_then(LanguageId::from_code);
         let language = localization::resolve_language(language_override);
         let install_channel = updater::current_install_channel();
@@ -1868,19 +2023,17 @@ pub fn run() {
                 language_override,
                 language,
                 install_channel,
-                session_percent: 0.0,
+                session_percent: None,
                 session_text: "--".to_string(),
-                weekly_percent: 0.0,
+                weekly_percent: None,
                 weekly_text: "--".to_string(),
-                codex_session_percent: 0.0,
                 codex_session_text: "--".to_string(),
-                codex_weekly_percent: 0.0,
                 codex_weekly_text: "--".to_string(),
-                antigravity_session_percent: 0.0,
+                antigravity_session_percent: None,
                 antigravity_session_text: "--".to_string(),
-                antigravity_weekly_percent: 0.0,
+                antigravity_weekly_percent: None,
                 antigravity_weekly_text: "--".to_string(),
-                claude_code_available,
+                claude_code_available: false,
                 show_claude_code: settings.show_claude_code,
                 show_codex: settings.show_codex,
                 show_antigravity: settings.show_antigravity,
@@ -1888,15 +2041,12 @@ pub fn run() {
                 show_weekly_window: settings.show_weekly_window,
                 alert_threshold_percent: settings.alert_threshold_percent,
                 notified_quota_windows: settings.notified_quota_windows.into_iter().collect(),
+                codex_alert_account: settings.codex_alert_account,
                 data: None,
-                pace_history: pace::History::load(),
+                pace_snapshot: pace::Snapshot::default(),
                 poll_interval_ms: settings.poll_interval_ms,
-                retry_count: 0,
-                force_notify_auth_error: false,
-                auth_error_paused_polling: false,
-                auth_watch_mode: poller::CredentialWatchMode::ActiveSource,
-                auth_watch_snapshot: Vec::new(),
-                last_poll_ok: false,
+                allow_model_calls: settings.allow_model_calls,
+                polling: polling::Controller::with_history(pace::History::load()),
                 update_status: UpdateStatus::Idle,
                 last_update_check_unix: settings.last_update_check_unix,
                 taskbar_index: settings.taskbar_index,
@@ -1949,16 +2099,6 @@ pub fn run() {
         // Initial render via UpdateLayeredWindow (for embedded) or InvalidateRect (fallback)
         render_layered();
 
-        // Poll timer: 15 minutes
-        let initial_poll_ms = {
-            let state = lock_state();
-            state
-                .as_ref()
-                .map(|s| s.poll_interval_ms)
-                .unwrap_or(POLL_15_MIN)
-        };
-        SetTimer(hwnd, TIMER_POLL, initial_poll_ms, None);
-
         // Watch for explorer.exe restarts so we can re-embed and re-add the tray
         // icon (the shell discards tray registrations when it restarts). This
         // runs on a dedicated thread, NOT a window timer: once explorer destroys
@@ -1966,12 +2106,7 @@ pub fn run() {
         // (WM_TIMER included), so a timer would never fire again.
         spawn_taskbar_watchdog();
 
-        // Initial poll
-        let send_hwnd = SendHwnd::from_hwnd(hwnd);
-        std::thread::spawn(move || {
-            diagnose::log("initial poll thread started");
-            do_poll(send_hwnd);
-        });
+        request_poll(hwnd, Trigger::Startup);
 
         schedule_auto_update_check(hwnd);
         let should_check_updates = {
@@ -2012,9 +2147,8 @@ fn render_layered() {
         session_text,
         weekly_pct,
         weekly_text,
-        codex_session_pct,
+        snapshot,
         codex_session_text,
-        codex_weekly_pct,
         codex_weekly_text,
         antigravity_session_pct,
         antigravity_session_text,
@@ -2038,9 +2172,8 @@ fn render_layered() {
                 s.session_text.clone(),
                 s.weekly_percent,
                 s.weekly_text.clone(),
-                s.codex_session_percent,
+                s.codex_snapshot(SystemTime::now()),
                 s.codex_session_text.clone(),
-                s.codex_weekly_percent,
                 s.codex_weekly_text.clone(),
                 s.antigravity_session_percent,
                 s.antigravity_session_text.clone(),
@@ -2136,9 +2269,8 @@ fn render_layered() {
             &session_text,
             weekly_pct,
             &weekly_text,
-            codex_session_pct,
+            snapshot,
             &codex_session_text,
-            codex_weekly_pct,
             &codex_weekly_text,
             antigravity_session_pct,
             &antigravity_session_text,
@@ -2366,17 +2498,16 @@ fn paint_content(
     track: &Color,
     language: LanguageId,
     strings: Strings,
-    session_pct: f64,
+    session_pct: Option<f64>,
     session_text: &str,
-    weekly_pct: f64,
+    weekly_pct: Option<f64>,
     weekly_text: &str,
-    codex_session_pct: f64,
+    snapshot: pace::Snapshot,
     codex_session_text: &str,
-    codex_weekly_pct: f64,
     codex_weekly_text: &str,
-    antigravity_session_pct: f64,
+    antigravity_session_pct: Option<f64>,
     antigravity_session_text: &str,
-    antigravity_weekly_pct: f64,
+    antigravity_weekly_pct: Option<f64>,
     antigravity_weekly_text: &str,
     show_claude_code: bool,
     show_codex: bool,
@@ -2386,27 +2517,13 @@ fn paint_content(
     codex_accent: &Color,
     antigravity_accent: &Color,
 ) {
-    let (session_level, weekly_level) = {
-        let state = lock_state();
-        state
-            .as_ref()
-            .filter(|s| s.last_poll_ok)
-            .and_then(|s| {
-                s.data.as_ref()?.codex.as_ref().map(|data| {
-                    let now = SystemTime::now();
-                    (
-                        pace::five_hour(&data.session, now),
-                        s.pace_history.weekly(&data.weekly, now).level,
-                    )
-                })
-            })
-            .unwrap_or_default()
-    };
+    let session_level = snapshot.session.level;
+    let weekly_level = snapshot.weekly.level;
     unsafe {
         let session_pct = usage_percent_for_display(language, session_pct);
         let weekly_pct = usage_percent_for_display(language, weekly_pct);
-        let codex_session_pct = usage_percent_for_display(language, codex_session_pct);
-        let codex_weekly_pct = usage_percent_for_display(language, codex_weekly_pct);
+        let codex_session_pct = snapshot.session.section.remaining().unwrap_or_default();
+        let codex_weekly_pct = snapshot.weekly.section.remaining().unwrap_or_default();
         let antigravity_session_pct = usage_percent_for_display(language, antigravity_session_pct);
         let antigravity_weekly_pct = usage_percent_for_display(language, antigravity_weekly_pct);
         let (label_width, text_width) = usage_layout_widths(language);
@@ -2498,7 +2615,11 @@ fn paint_content(
                 session_pct,
                 session_text,
                 codex_session_pct,
-                codex_session_text,
+                if snapshot.session.basis == pace::Basis::Expired {
+                    "--"
+                } else {
+                    codex_session_text
+                },
                 session_level,
                 antigravity_session_pct,
                 antigravity_session_text,
@@ -2528,7 +2649,11 @@ fn paint_content(
                 weekly_pct,
                 weekly_text,
                 codex_weekly_pct,
-                codex_weekly_text,
+                if snapshot.weekly.basis == pace::Basis::Expired {
+                    "--"
+                } else {
+                    codex_weekly_text
+                },
                 weekly_level,
                 antigravity_weekly_pct,
                 antigravity_weekly_text,
@@ -2575,6 +2700,7 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
                 "5XX"
             }
         }
+        poller::PollError::NoWindows => "--",
         poller::PollError::RequestFailed => {
             if language == LanguageId::SimplifiedChinese {
                 "错误"
@@ -2585,270 +2711,186 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
     }
 }
 
-fn do_poll(send_hwnd: SendHwnd) {
-    let hwnd = send_hwnd.to_hwnd();
-    let (show_claude_code, show_codex, show_antigravity) = {
+fn arm_poll_timer(hwnd: HWND) {
+    let delay = {
         let state = lock_state();
         state
             .as_ref()
-            .map(|s| (s.show_claude_code, s.show_codex, s.show_antigravity))
-            .unwrap_or((true, false, false))
+            .and_then(|s| s.polling.next_delay(s.poll_config(), Clock::now()))
     };
-
-    match poller::poll(show_claude_code, show_codex, show_antigravity) {
-        Ok(data) => {
-            let mut state = lock_state();
-            let mut quota_alerts = Vec::new();
-            if let Some(s) = state.as_mut() {
-                if let Some(claude_code) = data.claude_code.as_ref() {
-                    s.session_percent = claude_code.session.percentage;
-                    s.weekly_percent = claude_code.weekly.percentage;
-                } else if s.show_claude_code {
-                    s.session_percent = 0.0;
-                    s.weekly_percent = 0.0;
-                }
-                if let Some(codex) = data.codex.as_ref() {
-                    s.codex_session_percent = codex.session.percentage;
-                    s.codex_weekly_percent = codex.weekly.percentage;
-                } else if s.show_codex {
-                    s.codex_session_percent = 0.0;
-                    s.codex_weekly_percent = 0.0;
-                }
-                if let Some(antigravity) = data.antigravity.as_ref() {
-                    s.antigravity_session_percent = antigravity.session.percentage;
-                    s.antigravity_weekly_percent = antigravity.weekly.percentage;
-                } else if s.show_antigravity {
-                    s.antigravity_session_percent = 0.0;
-                    s.antigravity_weekly_percent = 0.0;
-                }
-                // Stop fast-poll if reset data is now fresh
-                if !poller::app_is_past_reset(&data) {
-                    unsafe {
-                        let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-                    }
-                }
-
-                quota_alerts = collect_low_quota_alerts(s, &data);
-                if let Some(codex) = data.codex.as_ref() {
-                    s.pace_history.record(&codex.weekly, SystemTime::now());
-                }
-                s.data = Some(data);
-                s.last_poll_ok = true;
-                refresh_usage_texts(s);
-
-                // Recovered from errors — restore normal poll interval
-                if s.retry_count > 0 {
-                    s.retry_count = 0;
-                    let interval = s.poll_interval_ms;
-                    unsafe {
-                        SetTimer(hwnd, TIMER_POLL, interval, None);
-                    }
-                }
-                s.force_notify_auth_error = false;
-                s.auth_error_paused_polling = false;
-                s.auth_watch_mode = poller::CredentialWatchMode::ActiveSource;
-                s.auth_watch_snapshot.clear();
-            }
-            drop(state);
-
-            for alert in &quota_alerts {
-                tray_icon::notify_balloon(hwnd, alert.kind, &alert.title, &alert.message);
-                diagnose::log(format!(
-                    "low quota alert emitted title={} message={}",
-                    alert.title, alert.message
-                ));
-            }
-            if !quota_alerts.is_empty() {
-                save_state_settings();
-            }
-
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
-            }
-        }
-        Err(e) => {
-            let auth_watch = match e {
-                poller::PollError::AuthRequired | poller::PollError::TokenExpired
-                    if show_antigravity && !show_claude_code && !show_codex =>
-                {
-                    Some((
-                        poller::CredentialWatchMode::Antigravity,
-                        poller::credential_watch_snapshot(poller::CredentialWatchMode::Antigravity),
-                    ))
-                }
-                poller::PollError::AuthRequired | poller::PollError::TokenExpired => Some((
-                    poller::CredentialWatchMode::ActiveSource,
-                    poller::credential_watch_snapshot(poller::CredentialWatchMode::ActiveSource),
-                )),
-                poller::PollError::NoCredentials => Some((
-                    poller::CredentialWatchMode::AllSources,
-                    poller::credential_watch_snapshot(poller::CredentialWatchMode::AllSources),
-                )),
-                poller::PollError::NetworkUnavailable
-                | poller::PollError::RateLimited
-                | poller::PollError::ServerError
-                | poller::PollError::RequestFailed => None,
-            };
-            // Distinguish auth-required errors from transient errors.
-            let notify_auth_error = {
-                let mut state = lock_state();
-                let mut should_notify = false;
-                if let Some(s) = state.as_mut() {
-                    s.last_poll_ok = false;
-                    match auth_watch {
-                        Some((watch_mode, watch_snapshot)) => {
-                            // Only show the balloon on the first failure so it doesn't spam.
-                            if s.retry_count == 0 || s.force_notify_auth_error {
-                                should_notify = true;
-                            }
-                            s.force_notify_auth_error = false;
-                            s.auth_error_paused_polling = true;
-                            s.auth_watch_mode = watch_mode;
-                            s.auth_watch_snapshot = watch_snapshot;
-                            s.session_text = "!".to_string();
-                            s.weekly_text = "!".to_string();
-                            s.codex_session_text = "!".to_string();
-                            s.codex_weekly_text = "!".to_string();
-                            s.antigravity_session_text = "!".to_string();
-                            s.antigravity_weekly_text = "!".to_string();
-                            s.retry_count = s.retry_count.saturating_add(1);
-                            unsafe {
-                                let _ = KillTimer(hwnd, TIMER_POLL);
-                                let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-                                let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
-                                SetTimer(hwnd, TIMER_POLL, s.poll_interval_ms, None);
-                            }
-                        }
-                        _ => {
-                            // Transient network, rate-limit, server, or response errors: exponential backoff.
-                            s.force_notify_auth_error = false;
-                            s.auth_error_paused_polling = false;
-                            s.auth_watch_mode = poller::CredentialWatchMode::ActiveSource;
-                            s.auth_watch_snapshot.clear();
-                            let label = poll_error_display_label(e, s.language).to_string();
-                            s.session_text = label.clone();
-                            s.weekly_text = label.clone();
-                            s.codex_session_text = label.clone();
-                            s.codex_weekly_text = label.clone();
-                            s.antigravity_session_text = label.clone();
-                            s.antigravity_weekly_text = label;
-                            s.retry_count = s.retry_count.saturating_add(1);
-                            let backoff = RETRY_BASE_MS.saturating_mul(
-                                1u32.checked_shl(s.retry_count - 1).unwrap_or(u32::MAX),
-                            );
-                            let retry_ms = backoff.min(s.poll_interval_ms);
-                            diagnose::log(format!(
-                                "usage poll failed category={} retry={} retry_ms={retry_ms}",
-                                e.category(),
-                                s.retry_count
-                            ));
-                            unsafe {
-                                let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-                                SetTimer(hwnd, TIMER_POLL, retry_ms, None);
-                            }
-                        }
-                    }
-                }
-                should_notify
-            };
-
-            if notify_auth_error {
-                let balloon = {
-                    let state = lock_state();
-                    state.as_ref().map(|s| {
-                        if s.show_claude_code {
-                            (
-                                s.language.strings(),
-                                tray_icon::TrayIconKind::Claude,
-                                s.language.strings().token_expired_title,
-                                s.language.strings().token_expired_body,
-                            )
-                        } else if s.show_codex {
-                            (
-                                s.language.strings(),
-                                tray_icon::TrayIconKind::Codex,
-                                s.language.strings().codex_token_expired_title,
-                                s.language.strings().codex_token_expired_body,
-                            )
-                        } else {
-                            (
-                                s.language.strings(),
-                                tray_icon::TrayIconKind::Antigravity,
-                                s.language.strings().antigravity_token_expired_title,
-                                s.language.strings().antigravity_token_expired_body,
-                            )
-                        }
-                    })
-                };
-                if let Some((_strings, kind, title, body)) = balloon {
-                    tray_icon::notify_balloon(hwnd, kind, title, body);
-                }
-            }
-
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
-            }
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_POLL);
+        if let Some(delay) = delay {
+            SetTimer(
+                hwnd,
+                TIMER_POLL,
+                delay.as_millis().clamp(50, u32::MAX as u128) as u32,
+                None,
+            );
         }
     }
 }
 
+fn request_poll(hwnd: HWND, trigger: Trigger) {
+    let (batch, check_after_poll) = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else { return };
+        (
+            s.polling.begin(s.poll_config(), trigger, Clock::now()),
+            trigger == Trigger::Startup && !s.show_claude_code,
+        )
+    };
+    arm_poll_timer(hwnd);
+    let Some(batch) = batch else { return };
+    let target = SendHwnd::from_hwnd(hwnd);
+    if let Err(error) = std::thread::Builder::new()
+        .name("usage-poll".into())
+        .spawn(move || {
+            let layout_changed =
+                trigger == Trigger::Startup && !check_after_poll && check_claude_availability();
+            if layout_changed {
+                // The old batch is invalidated by the config change. The next
+                // timer will fetch each newly enabled service with fresh settings.
+                save_state_settings();
+            }
+            let completed = batch.execute(|generation, config| {
+                lock_state()
+                    .as_ref()
+                    .is_some_and(|s| s.polling.current(generation) && config == s.poll_config())
+            });
+            let changed = accept_poll(target.to_hwnd(), completed);
+            if let Some(s) = lock_state().as_mut() {
+                s.polling.finish();
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    target.to_hwnd(),
+                    WM_APP_USAGE_UPDATED,
+                    WPARAM((changed || layout_changed) as usize),
+                    LPARAM(layout_changed as isize),
+                );
+            }
+            if check_after_poll {
+                check_claude_availability();
+            }
+        })
+    {
+        diagnose::log_error("unable to start usage poll", error);
+        if let Some(s) = lock_state().as_mut() {
+            s.polling.finish();
+        }
+        unsafe {
+            SetTimer(hwnd, TIMER_POLL, 30_000, None);
+        }
+    }
+}
+
+fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
+    let (bytes, alerts, auth_notifications, notifications_changed) = {
+        let mut state = lock_state();
+        let Some(s) = state.as_mut() else {
+            return false;
+        };
+        let config = s.poll_config();
+        let mut data = s.data.unwrap_or_default();
+        let changes = s.polling.accept(completed, config, &mut data, Clock::now());
+        if !changes.changed {
+            return false;
+        }
+        if let Some(snapshot) = changes.snapshot {
+            s.pace_snapshot = snapshot;
+        }
+        s.session_percent = data.claude_code.and_then(|u| u.session.percentage);
+        s.weekly_percent = data.claude_code.and_then(|u| u.weekly.percentage);
+        s.antigravity_session_percent = data.antigravity.and_then(|u| u.session.percentage);
+        s.antigravity_weekly_percent = data.antigravity.and_then(|u| u.weekly.percentage);
+        s.data = Some(data);
+        refresh_usage_texts(s);
+        let previous_notifications = s.notified_quota_windows.clone();
+        let previous_owner = s.codex_alert_account;
+        if let Some(codex) = changes.fresh.codex {
+            update_codex_alert_scope(
+                &mut s.notified_quota_windows,
+                &mut s.codex_alert_account,
+                codex.codex_account,
+                &changes.codex_cycles,
+            );
+        }
+        let alerts = collect_low_quota_alerts(s, &changes.fresh);
+        let notifications_changed = previous_notifications != s.notified_quota_windows
+            || (previous_owner != s.codex_alert_account
+                && s.notified_quota_windows
+                    .iter()
+                    .any(|key| key.starts_with("codex:")));
+        let strings = s.language.strings();
+        let auth_notifications = changes
+            .notify
+            .into_iter()
+            .map(|provider| match provider {
+                Provider::Claude => (
+                    tray_icon::TrayIconKind::Claude,
+                    strings.token_expired_title,
+                    strings.token_expired_body,
+                ),
+                Provider::Codex => (
+                    tray_icon::TrayIconKind::Codex,
+                    strings.codex_token_expired_title,
+                    strings.codex_token_expired_body,
+                ),
+                Provider::Antigravity => (
+                    tray_icon::TrayIconKind::Antigravity,
+                    strings.antigravity_token_expired_title,
+                    strings.antigravity_token_expired_body,
+                ),
+            })
+            .collect::<Vec<_>>();
+        (
+            changes.history_bytes,
+            alerts,
+            auth_notifications,
+            notifications_changed,
+        )
+    };
+    if let Some(bytes) = bytes {
+        pace::History::save(&bytes);
+    }
+    if notifications_changed {
+        save_state_settings();
+    }
+    for alert in alerts {
+        tray_icon::notify_balloon(hwnd, alert.kind, &alert.title, &alert.message);
+    }
+    for (kind, title, body) in auth_notifications {
+        tray_icon::notify_balloon(hwnd, kind, title, body);
+    }
+    true
+}
+
 fn schedule_countdown_timer() {
     let state = lock_state();
-    let s = match state.as_ref() {
-        Some(s) => s,
-        None => return,
-    };
-
+    let Some(s) = state.as_ref() else { return };
     let hwnd = s.hwnd.to_hwnd();
-    if !s.last_poll_ok {
-        unsafe {
-            let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
-            let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-        }
-        return;
-    }
-
-    let data = match &s.data {
-        Some(d) => d,
-        None => return,
-    };
-
-    // If a reset time has passed, poll every 5s to pick up fresh data
-    if poller::app_is_past_reset(data) {
-        unsafe {
-            SetTimer(hwnd, TIMER_RESET_POLL, 5_000, None);
-        }
-    }
-
-    let delays = [
-        data.claude_code
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.claude_code
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-        data.codex
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.codex
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-        data.antigravity
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
-        data.antigravity
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-    ];
-    let min_delay = delays.into_iter().flatten().min();
-
-    let ms = min_delay
-        .unwrap_or(Duration::from_secs(60))
-        .as_millis()
-        .max(1000) as u32;
-
+    let data = s.data.unwrap_or_default();
+    let delays = [data.claude_code, data.codex, data.antigravity]
+        .into_iter()
+        .flatten()
+        .flat_map(|usage| [usage.session, usage.weekly])
+        .filter_map(|section| poller::time_until_display_change(section.resets_at));
+    let stale = s
+        .pace_snapshot
+        .until_stale(SystemTime::now(), s.poll_interval_ms);
+    let next = delays.chain(stale).min();
+    drop(state);
     unsafe {
-        SetTimer(hwnd, TIMER_COUNTDOWN, ms, None);
+        let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
+        if let Some(delay) = next {
+            SetTimer(
+                hwnd,
+                TIMER_COUNTDOWN,
+                delay.as_millis().max(1000) as u32,
+                None,
+            );
+        }
     }
 }
 
@@ -2885,12 +2927,18 @@ fn update_display() {
         None => return,
     };
 
-    // Don't overwrite error text with stale cached data
-    if !s.last_poll_ok {
-        return;
-    }
-
+    // On a countdown tick or wake, update the shell only when an actual
+    // balance appears/disappears. Do not rebuild tray icons every second.
+    let missing = |s: &AppState| (s.codex_session_text == "--", s.codex_weekly_text == "--");
+    let before = missing(s);
     refresh_usage_texts(s);
+    if s.show_codex && missing(s) != before {
+        let hwnd = s.hwnd.to_hwnd();
+        drop(state);
+        if let Some(icon) = tray_icon_data_from_state() {
+            tray_icon::update(hwnd, &icon.tooltip);
+        }
+    }
 }
 
 fn suppress_tray_reposition_for(duration: Duration) {
@@ -2919,7 +2967,9 @@ fn tray_reposition_is_suppressed() -> bool {
 fn restore_taskbar_order() {
     let target = {
         let state = lock_state();
-        state.as_ref().filter(|s| s.embedded && s.widget_visible)
+        state
+            .as_ref()
+            .filter(|s| s.embedded && s.widget_visible)
             .and_then(|s| s.taskbar_hwnd.map(|parent| (s.hwnd.to_hwnd(), parent)))
     };
     if let Some((hwnd, parent)) = target {
@@ -2928,8 +2978,16 @@ fn restore_taskbar_order() {
                 && GetWindow(hwnd, GW_HWNDPREV).is_ok_and(|previous| !previous.is_invalid())
             {
                 // HWND_TOP only reorders siblings; never raise the taskbar itself.
-                if SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER).is_err()
+                if SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+                .is_err()
                 {
                     diagnose::log("unable to restore taskbar child order");
                 }
@@ -3138,6 +3196,9 @@ unsafe extern "system" fn wnd_proc(
                 "power message WM_POWERBROADCAST wparam={:?}",
                 wparam.0
             ));
+            update_display();
+            arm_poll_timer(hwnd);
+            schedule_countdown_timer();
             position_at_taskbar();
             render_layered();
             LRESULT(1)
@@ -3145,64 +3206,11 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             let timer_id = wparam.0;
             match timer_id {
-                TIMER_POLL => {
-                    let auth_watch = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| {
-                            (
-                                s.auth_error_paused_polling,
-                                s.auth_watch_mode,
-                                s.auth_watch_snapshot.clone(),
-                            )
-                        })
-                    };
-                    match auth_watch {
-                        Some((true, watch_mode, previous_snapshot)) => {
-                            let current_snapshot = poller::credential_watch_snapshot(watch_mode);
-                            if current_snapshot != previous_snapshot {
-                                let mut state = lock_state();
-                                if let Some(s) = state.as_mut() {
-                                    if s.auth_error_paused_polling
-                                        && s.auth_watch_mode == watch_mode
-                                    {
-                                        s.auth_watch_snapshot = current_snapshot;
-                                    }
-                                }
-                                drop(state);
-                                let sh = SendHwnd::from_hwnd(hwnd);
-                                std::thread::spawn(move || {
-                                    do_poll(sh);
-                                });
-                            }
-                        }
-                        Some((false, _, _)) => {
-                            let sh = SendHwnd::from_hwnd(hwnd);
-                            std::thread::spawn(move || {
-                                do_poll(sh);
-                            });
-                        }
-                        None => {}
-                    }
-                }
+                TIMER_POLL => request_poll(hwnd, Trigger::Timer),
                 TIMER_COUNTDOWN => {
                     update_display();
                     render_layered();
                     schedule_countdown_timer();
-                }
-                TIMER_RESET_POLL => {
-                    let should_poll = {
-                        let state = lock_state();
-                        state
-                            .as_ref()
-                            .map(|s| !s.auth_error_paused_polling)
-                            .unwrap_or(false)
-                    };
-                    if should_poll {
-                        let sh = SendHwnd::from_hwnd(hwnd);
-                        std::thread::spawn(move || {
-                            do_poll(sh);
-                        });
-                    }
                 }
                 TIMER_UPDATE_CHECK => {
                     begin_update_check(hwnd, false);
@@ -3212,6 +3220,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_USAGE_UPDATED => {
+            arm_poll_timer(hwnd);
+            if wparam.0 == 0 {
+                return LRESULT(0);
+            }
+            if lparam.0 != 0 {
+                position_at_taskbar();
+            }
             check_theme_change();
             check_language_change();
             render_layered();
@@ -3407,26 +3422,10 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 as u16;
             match id {
-                1 => {
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            s.session_text = "...".to_string();
-                            s.weekly_text = "...".to_string();
-                            s.codex_session_text = "...".to_string();
-                            s.codex_weekly_text = "...".to_string();
-                            s.force_notify_auth_error = true;
-                        }
-                    }
-                    render_layered();
-                    let sh = SendHwnd::from_hwnd(hwnd);
-                    std::thread::spawn(move || {
-                        do_poll(sh);
-                    });
-                }
+                1 => request_poll(hwnd, Trigger::Manual),
                 IDM_PACE_DETAILS => {
-                    let message = pace_details();
-                    show_info_message(hwnd, "Codex Usage — Pace", &message);
+                    let (title, message) = pace_details();
+                    show_info_message(hwnd, &title, &message);
                 }
                 IDM_VERSION_ACTION => {
                     let (install_channel, release) = {
@@ -3508,6 +3507,13 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
+                IDM_ALLOW_MODEL_CALLS => {
+                    if let Some(s) = lock_state().as_mut() {
+                        s.allow_model_calls = !s.allow_model_calls;
+                    }
+                    request_poll(hwnd, Trigger::Settings);
+                    save_state_settings();
+                }
                 IDM_START_WITH_WINDOWS => {
                     set_startup_enabled(!is_startup_enabled());
                 }
@@ -3525,9 +3531,9 @@ unsafe extern "system" fn wnd_proc(
                             s.poll_interval_ms = new_interval;
                         }
                     }
+                    request_poll(hwnd, Trigger::Settings);
                     save_state_settings();
-                    // Reset the poll timer with the new interval
-                    SetTimer(hwnd, TIMER_POLL, new_interval, None);
+                    schedule_countdown_timer();
                 }
                 IDM_SHOW_SESSION_WINDOW | IDM_SHOW_WEEKLY_WINDOW => {
                     {
@@ -3563,10 +3569,7 @@ unsafe extern "system" fn wnd_proc(
                         let mut state = lock_state();
                         if let Some(s) = state.as_mut() {
                             s.alert_threshold_percent = threshold;
-                            if threshold == 0 {
-                                s.notified_quota_windows.clear();
-                                Vec::new()
-                            } else if let Some(data) = s.data.clone() {
+                            if let Some(data) = s.data {
                                 collect_low_quota_alerts(s, &data)
                             } else {
                                 Vec::new()
@@ -3606,22 +3609,25 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 _ => {}
                             }
-                            s.session_text = "...".to_string();
-                            s.weekly_text = "...".to_string();
-                            s.codex_session_text = "...".to_string();
-                            s.codex_weekly_text = "...".to_string();
-                            s.antigravity_session_text = "...".to_string();
-                            s.antigravity_weekly_text = "...".to_string();
+                            if let Some(data) = s.data.as_mut() {
+                                if !s.show_claude_code {
+                                    data.claude_code = None;
+                                }
+                                if !s.show_codex {
+                                    data.codex = None;
+                                }
+                                if !s.show_antigravity {
+                                    data.antigravity = None;
+                                }
+                            }
+                            refresh_usage_texts(s);
                         }
                     }
+                    request_poll(hwnd, Trigger::Settings);
                     save_state_settings();
                     position_at_taskbar();
                     render_layered();
                     sync_tray_icons(hwnd);
-                    let sh = SendHwnd::from_hwnd(hwnd);
-                    std::thread::spawn(move || {
-                        do_poll(sh);
-                    });
                 }
                 IDM_LANG_SYSTEM
                 | IDM_LANG_ENGLISH
@@ -3711,6 +3717,7 @@ fn show_context_menu(hwnd: HWND) {
     unsafe {
         let (
             current_interval,
+            allow_model_calls,
             strings,
             language,
             language_override,
@@ -3730,6 +3737,7 @@ fn show_context_menu(hwnd: HWND) {
             match state.as_ref() {
                 Some(s) => (
                     s.poll_interval_ms,
+                    s.allow_model_calls,
                     s.language.strings(),
                     s.language,
                     s.language_override,
@@ -3747,6 +3755,7 @@ fn show_context_menu(hwnd: HWND) {
                 ),
                 None => (
                     POLL_15_MIN,
+                    false,
                     LanguageId::English.strings(),
                     LanguageId::English,
                     None,
@@ -3767,11 +3776,7 @@ fn show_context_menu(hwnd: HWND) {
 
         let menu = CreatePopupMenu().unwrap();
 
-        let pace_label = native_interop::wide_str(if language == LanguageId::Japanese {
-            "消費ペース・1日の目安"
-        } else {
-            "Consumption pace / daily budget"
-        });
+        let pace_label = native_interop::wide_str(strings.pace.menu);
         let _ = AppendMenuW(
             menu,
             MENU_ITEM_FLAGS(0),
@@ -3986,6 +3991,18 @@ fn show_context_menu(hwnd: HWND) {
         // Settings submenu
         let settings_menu = CreatePopupMenu().unwrap();
 
+        let model_call_label = native_interop::wide_str(strings.pace.allow_model);
+        let _ = AppendMenuW(
+            settings_menu,
+            if allow_model_calls {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            },
+            IDM_ALLOW_MODEL_CALLS as usize,
+            PCWSTR::from_raw(model_call_label.as_ptr()),
+        );
+
         let startup_str = native_interop::wide_str(strings.start_with_windows);
         let startup_flags = if is_startup_enabled() {
             MF_CHECKED
@@ -4183,9 +4200,8 @@ fn paint(hdc: HDC, hwnd: HWND) {
         session_text,
         weekly_pct,
         weekly_text,
-        codex_session_pct,
+        snapshot,
         codex_session_text,
-        codex_weekly_pct,
         codex_weekly_text,
         antigravity_session_pct,
         antigravity_session_text,
@@ -4207,9 +4223,8 @@ fn paint(hdc: HDC, hwnd: HWND) {
                 s.session_text.clone(),
                 s.weekly_percent,
                 s.weekly_text.clone(),
-                s.codex_session_percent,
+                s.codex_snapshot(SystemTime::now()),
                 s.codex_session_text.clone(),
-                s.codex_weekly_percent,
                 s.codex_weekly_text.clone(),
                 s.antigravity_session_percent,
                 s.antigravity_session_text.clone(),
@@ -4273,9 +4288,8 @@ fn paint(hdc: HDC, hwnd: HWND) {
             &session_text,
             weekly_pct,
             &weekly_text,
-            codex_session_pct,
+            snapshot,
             &codex_session_text,
-            codex_weekly_pct,
             &codex_weekly_text,
             antigravity_session_pct,
             &antigravity_session_text,
@@ -4341,15 +4355,11 @@ fn draw_row(
     } else {
         *text_color
     };
-    let warning_color = match codex_level {
-        pace::Level::Normal => None,
-        pace::Level::Caution => Some(Color::from_hex(if is_dark { "#F2CC60" } else { "#916900" })),
-        pace::Level::Warning => Some(Color::from_hex(if is_dark { "#FF8585" } else { "#B42318" })),
-    };
-    if let Some(color) = warning_color {
+    let pace_color = codex_pace_color(codex_level, is_dark);
+    if let Some(color) = pace_color {
         codex_value_color = color;
     }
-    let codex_accent = warning_color.as_ref().unwrap_or(codex_accent);
+    let codex_accent = pace_color.as_ref().unwrap_or(codex_accent);
 
     unsafe {
         let label_width_px = sc(label_width);
@@ -4524,6 +4534,132 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_gauges_draw_blue_and_zero_quota_text_on_both_themes() {
+        // Paint into a private memory bitmap. No app window, desktop capture,
+        // system theme changes, credentials or network are involved.
+        fn luminance(color: Color) -> f64 {
+            let linear = |v: u8| {
+                let c = v as f64 / 255.;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        for dark in [true, false] {
+            let blue = codex_pace_color(pace::Level::Surplus, dark).unwrap();
+            let red = codex_pace_color(pace::Level::Warning, dark).unwrap();
+            let track = Color::from_hex(if dark { "#444444" } else { "#AAAAAA" });
+            let bg = Color::from_hex(if dark { "#1C1C1C" } else { "#F3F3F3" });
+            let (a, b) = (luminance(blue), luminance(bg));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            println!("dark={dark} blue contrast {ratio:.2}");
+            assert!(ratio >= 4.5 && blue.b > blue.g && blue.g > blue.r);
+            assert_ne!(blue.to_colorref(), codex_accent_color(dark).to_colorref());
+            unsafe {
+                let dc = CreateCompatibleDC(HDC::default());
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: 300,
+                        biHeight: -60,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let bitmap =
+                    CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let old = SelectObject(dc, bitmap);
+                let _ = SetBkMode(dc, TRANSPARENT);
+                for (y, value, text, level) in [
+                    (0, 50., "50%", pace::Level::Surplus),
+                    (20, 0., "0%", pace::Level::Warning),
+                    (40, 0., "--", pace::Level::Pending),
+                ] {
+                    draw_row(
+                        dc,
+                        0,
+                        y,
+                        dark,
+                        &bg,
+                        "5h",
+                        0.,
+                        "",
+                        value,
+                        text,
+                        level,
+                        0.,
+                        "",
+                        false,
+                        true,
+                        false,
+                        &claude_accent_color(),
+                        &codex_accent_color(dark),
+                        &antigravity_accent_color(),
+                        &track,
+                        LABEL_WIDTH,
+                        TEXT_WIDTH,
+                    );
+                }
+                let x = sc(LABEL_WIDTH) + sc(LABEL_RIGHT_MARGIN);
+                assert_eq!(GetPixel(dc, x + 20, 6).0, blue.to_colorref());
+                assert_eq!(GetPixel(dc, x + 80, 6).0, track.to_colorref());
+                for y in [26, 46] {
+                    assert_eq!(GetPixel(dc, x + 20, y).0, track.to_colorref());
+                }
+                let start = x + model_usage_width(SEGMENT_COUNT, 0);
+                for (y, color) in [(0, blue), (20, red)] {
+                    assert!((y..y + SEGMENT_H).any(|row| (start..start + TEXT_WIDTH)
+                        .any(|col| GetPixel(dc, col, row).0 == color.to_colorref())));
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(bitmap);
+                let _ = DeleteDC(dc);
+            }
+        }
+    }
+
+    #[test]
+    fn tray_clicks_and_monitor_restore_have_separate_messages() {
+        let messages = [
+            WM_APP_USAGE_UPDATED,
+            WM_APP_UPDATE_CHECK_COMPLETE,
+            WM_APP_TRAY,
+            WM_APP_RESTORE_TASKBAR_ORDER,
+        ];
+        assert_eq!(BTreeSet::from(messages).len(), messages.len());
+    }
+
+    #[test]
+    fn missing_window_has_no_fill_and_preserves_alert_key() {
+        assert_eq!(usage_percent_for_display(LanguageId::Japanese, None), 0.0);
+        let original = BTreeSet::from(["codex:session:2000000000".to_string()]);
+        let mut notified = original.clone();
+        let mut alerts = Vec::new();
+        append_quota_alert(
+            &mut alerts,
+            &mut notified,
+            20,
+            LanguageId::Japanese,
+            tray_icon::TrayIconKind::Codex,
+            "codex",
+            "Codex",
+            UsageWindowKind::Session,
+            "5h",
+            &crate::models::UsageSection::default(),
+            UNIX_EPOCH,
+            UNIX_EPOCH,
+        );
+        assert!(alerts.is_empty());
+        assert_eq!(notified, original);
+    }
+
+    #[test]
     fn widget_gauge_and_text_both_show_remaining() {
         for language in [
             LanguageId::Japanese,
@@ -4531,9 +4667,9 @@ mod tests {
             LanguageId::SimplifiedChinese,
         ] {
             for (used, remaining) in [(0.0, 100.0), (25.0, 75.0), (100.0, 0.0)] {
-                assert_eq!(usage_percent_for_display(language, used), remaining);
+                assert_eq!(usage_percent_for_display(language, Some(used)), remaining);
                 let section = crate::models::UsageSection {
-                    percentage: used,
+                    percentage: Some(used),
                     resets_at: None,
                 };
                 let text = poller::format_line(
@@ -4645,6 +4781,19 @@ mod tests {
     }
 
     #[test]
+    fn model_execution_defaults_off_for_existing_settings_and_round_trips() {
+        assert!(!SettingsFile::default().allow_model_calls);
+        let mut settings: SettingsFile = serde_json::from_str(&test_settings_json("ja")).unwrap();
+        assert!(!settings.allow_model_calls);
+        settings.allow_model_calls = true;
+        let roundtrip: SettingsFile =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(roundtrip.allow_model_calls);
+        assert_eq!(roundtrip.language, settings.language);
+        assert_eq!(default_poll_interval(), 900_000);
+    }
+
+    #[test]
     fn loads_legacy_settings_when_new_path_is_missing() {
         let base = std::env::temp_dir().join(format!(
             "codex-usage-settings-test-{}-{}",
@@ -4743,18 +4892,16 @@ mod tests {
 
     #[test]
     fn unavailable_claude_cli_is_disabled_without_disabling_codex() {
-        let settings = SettingsFile {
-            show_claude_code: true,
-            show_codex: false,
-            show_antigravity: false,
-            ..SettingsFile::default()
-        };
-
-        let (settings, changed) = apply_claude_code_availability(settings, false);
-
-        assert!(changed);
-        assert!(!settings.show_claude_code);
-        assert!(settings.show_codex);
+        for (selected, available, other, expected) in [
+            (true, false, false, (false, true, true)),
+            (true, false, true, (false, false, true)),
+            (true, true, false, (true, false, false)),
+            (false, true, true, (false, false, false)),
+        ] {
+            let (mut claude, mut codex) = (selected, false);
+            let changed = apply_claude_code_availability(&mut claude, &mut codex, other, available);
+            assert_eq!((claude, codex, changed), expected);
+        }
     }
 
     #[test]
@@ -4772,12 +4919,230 @@ mod tests {
     }
 
     #[test]
+    fn expired_or_undated_low_balance_does_not_replace_a_known_notification() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let original = BTreeSet::from(["codex:session:2000000500:20".to_owned()]);
+        let mut notified = original.clone();
+        let mut alerts = Vec::new();
+        for deadline in [None, Some(now), Some(now - Duration::from_secs(120))] {
+            append_quota_alert(
+                &mut alerts,
+                &mut notified,
+                20,
+                LanguageId::Japanese,
+                tray_icon::TrayIconKind::Codex,
+                "codex",
+                "Codex",
+                UsageWindowKind::Session,
+                "5h",
+                &crate::models::UsageSection::new(Some(100.), deadline),
+                now,
+                now,
+            );
+        }
+        assert!(alerts.is_empty());
+        assert_eq!(notified, original);
+    }
+
+    fn notify_session(
+        notified: &mut BTreeSet<String>,
+        threshold: u8,
+        remaining: f64,
+        reset: Option<u64>,
+    ) -> bool {
+        let mut alerts = Vec::new();
+        append_quota_alert(
+            &mut alerts,
+            notified,
+            threshold,
+            LanguageId::Japanese,
+            tray_icon::TrayIconKind::Codex,
+            "codex",
+            "Codex",
+            UsageWindowKind::Session,
+            "5h",
+            &crate::models::UsageSection::new(
+                Some(100. - remaining),
+                reset.map(|t| UNIX_EPOCH + Duration::from_secs(t)),
+            ),
+            UNIX_EPOCH,
+            UNIX_EPOCH,
+        );
+        !alerts.is_empty()
+    }
+
+    #[test]
+    fn a_new_codex_account_retires_only_its_own_alerts_even_without_history() {
+        let original = SettingsFile {
+            alert_threshold_percent: 20,
+            codex_alert_account: CodexAccount::from_id(Some("example-account-a")),
+            notified_quota_windows: vec![
+                "codex:session:3000:20".into(),
+                "codex:weekly:7000:10".into(),
+                "claude:session:3000:20".into(),
+                "antigravity:weekly:7000:10".into(),
+            ],
+            ..SettingsFile::default()
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        assert!(!json.contains("example-account-a"));
+        let saved: SettingsFile = serde_json::from_str(&json).unwrap();
+        let mut notified = saved.notified_quota_windows.into_iter().collect();
+        let mut owner = saved.codex_alert_account;
+        for account in [None, original.codex_alert_account] {
+            update_codex_alert_scope(
+                &mut notified,
+                &mut owner,
+                account,
+                &pace::CycleChanges::default(),
+            );
+            assert!(!notify_session(&mut notified, 20, 5., Some(3000)));
+            assert_eq!(notified.len(), 4);
+        }
+        let next = CodexAccount::from_id(Some("example-account-b"));
+        update_codex_alert_scope(
+            &mut notified,
+            &mut owner,
+            next,
+            &pace::CycleChanges::default(),
+        );
+        assert_eq!(owner, next);
+        assert_eq!(notified.len(), 2);
+        assert!(notified.contains("claude:session:3000:20"));
+        assert!(notified.contains("antigravity:weekly:7000:10"));
+        assert!(notify_session(&mut notified, 20, 5., Some(3000)));
+        notified.insert("codex:weekly:7000:20".into());
+        let cycle = pace::CycleChanges {
+            session: true,
+            ..Default::default()
+        };
+        update_codex_alert_scope(&mut notified, &mut owner, next, &cycle);
+        assert!(notified.contains("codex:weekly:7000:20"));
+        assert!(notify_session(&mut notified, 20, 5., Some(3000)));
+    }
+
+    #[test]
+    fn alert_thresholds_are_independent_for_one_cycle_even_after_a_restart() {
+        let mut notified = BTreeSet::from(["claude:weekly:4000:20".to_owned()]);
+        assert!(notify_session(&mut notified, 20, 20., None));
+        assert!(!notify_session(&mut notified, 10, 15., Some(3000)));
+        assert!(notified.contains("codex:session:3000:20"));
+        assert!(!notify_session(&mut notified, 20, 15., Some(3000)));
+        assert!(notify_session(&mut notified, 10, 10., None));
+        assert!(!notify_session(&mut notified, 20, 10., Some(3000)));
+        assert!(!notify_session(&mut notified, 0, 0., Some(3000)));
+        let settings = SettingsFile {
+            alert_threshold_percent: 20,
+            notified_quota_windows: notified.into_iter().collect(),
+            ..SettingsFile::default()
+        };
+        let json = serde_json::to_vec(&settings).unwrap();
+        let saved = normalize_settings(serde_json::from_slice(&json).unwrap());
+        let mut notified = saved.notified_quota_windows.into_iter().collect();
+        for threshold in [20, 10] {
+            assert!(!notify_session(&mut notified, threshold, 5., Some(3000)));
+        }
+        assert!(notify_session(&mut notified, 20, 5., Some(6000)));
+        assert!(notify_session(&mut notified, 10, 5., Some(6000)));
+        assert!(notified.contains("claude:weekly:4000:20"));
+        assert_eq!(notified.len(), 3);
+    }
+
+    #[test]
+    fn unknown_deadline_promotes_all_thresholds_without_repeating_an_alert() {
+        let mut notified = BTreeSet::new();
+        for threshold in [20, 10] {
+            assert!(notify_session(&mut notified, threshold, 9., None));
+            assert!(!notify_session(&mut notified, threshold, 9., None));
+        }
+        for threshold in [20, 10] {
+            assert!(!notify_session(&mut notified, threshold, 9., Some(5000)));
+            assert!(notified.contains(&format!("codex:session:5000:{threshold}")));
+        }
+        assert_eq!(notified.len(), 2);
+    }
+
+    #[test]
+    fn an_unknown_deadline_cannot_suppress_alerts_after_sleep_into_a_new_cycle() {
+        let hour = 3600;
+        let mut notified = BTreeSet::new();
+        assert!(notify_session(&mut notified, 20, 18., None));
+        let saved = serde_json::to_vec(&notified).unwrap();
+        let mut notified = serde_json::from_slice(&saved).unwrap();
+        let at = UNIX_EPOCH + Duration::from_secs(6 * hour);
+        let mut alerts = Vec::new();
+        for _ in 0..2 {
+            append_quota_alert(
+                &mut alerts,
+                &mut notified,
+                20,
+                LanguageId::Japanese,
+                tray_icon::TrayIconKind::Codex,
+                "codex",
+                "Codex",
+                UsageWindowKind::Session,
+                "5h",
+                &crate::models::UsageSection::new(
+                    Some(85.),
+                    Some(UNIX_EPOCH + Duration::from_secs(8 * hour)),
+                ),
+                at,
+                at,
+            );
+        }
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            notified,
+            BTreeSet::from(["codex:session:28800:20".to_owned()])
+        );
+    }
+
+    #[test]
+    fn undated_thresholds_are_scoped_by_their_individual_observation_times() {
+        let hour = 3600;
+        let mut notified = BTreeSet::new();
+        let mut record = |level, at, deadline| {
+            record_quota_alert(
+                &mut notified,
+                "codex:session:",
+                deadline,
+                at,
+                5 * hour,
+                Some(level),
+            )
+        };
+        assert!(record(20, 0, None));
+        assert!(record(10, 3 * hour, None));
+        // Reset at hour 7 implies a cycle starting at hour 2.
+        assert!(record(20, 4 * hour, Some(7 * hour)));
+        assert!(!record(10, 4 * hour, Some(7 * hour)));
+        assert!(!record(20, 4 * hour, None));
+        assert!(record(20, 8 * hour, None));
+        assert!(!record(20, 12 * hour, None));
+        assert!(record(20, 13 * hour, None));
+    }
+
+    #[test]
+    fn legacy_alerts_migrate_to_the_saved_threshold() {
+        for reset in ["unknown", "5000"] {
+            let settings = normalize_settings(SettingsFile {
+                alert_threshold_percent: 20,
+                notified_quota_windows: vec![format!("codex:session:{reset}")],
+                ..SettingsFile::default()
+            });
+            let mut notified = settings.notified_quota_windows.into_iter().collect();
+            assert!(!notify_session(&mut notified, 20, 5., Some(5000)));
+            assert!(notify_session(&mut notified, 10, 5., Some(5000)));
+        }
+    }
+
+    #[test]
     fn low_quota_alert_is_deduplicated_until_reset_window_changes() {
         let mut alerts = Vec::new();
         let mut notified = BTreeSet::new();
         let first_reset = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
         let first = crate::models::UsageSection {
-            percentage: 85.0,
+            percentage: Some(85.0),
             resets_at: Some(first_reset),
         };
 
@@ -4789,9 +5154,11 @@ mod tests {
             tray_icon::TrayIconKind::Codex,
             "codex",
             "Codex",
-            "session",
+            UsageWindowKind::Session,
             "5小时",
             &first,
+            UNIX_EPOCH,
+            UNIX_EPOCH,
         );
         append_quota_alert(
             &mut alerts,
@@ -4801,15 +5168,17 @@ mod tests {
             tray_icon::TrayIconKind::Codex,
             "codex",
             "Codex",
-            "session",
+            UsageWindowKind::Session,
             "5小时",
             &first,
+            UNIX_EPOCH,
+            UNIX_EPOCH,
         );
         assert_eq!(alerts.len(), 1);
         assert!(alerts[0].message.contains("仅剩 15%"));
 
         let next = crate::models::UsageSection {
-            percentage: 90.0,
+            percentage: Some(90.0),
             resets_at: Some(first_reset + Duration::from_secs(18_000)),
         };
         append_quota_alert(
@@ -4820,9 +5189,11 @@ mod tests {
             tray_icon::TrayIconKind::Codex,
             "codex",
             "Codex",
-            "session",
+            UsageWindowKind::Session,
             "5小时",
             &next,
+            UNIX_EPOCH,
+            UNIX_EPOCH,
         );
         assert_eq!(alerts.len(), 2);
         assert_eq!(notified.len(), 1);

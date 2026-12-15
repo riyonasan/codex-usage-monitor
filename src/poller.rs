@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 
 use crate::diagnose;
 use crate::localization::Strings;
-use crate::models::{AppUsageData, UsageData, UsageSection};
+use crate::models::{CodexAccount, UsageData, UsageSection};
 use crate::native_interop;
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -27,22 +27,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MODEL_FALLBACK_CHAIN: &[&str] = &["claude-3-haiku-20240307", "claude-haiku-4-5-20251001"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PollError {
-    AuthRequired,
-    NoCredentials,
-    TokenExpired,
-    NetworkUnavailable,
-    RateLimited,
-    ServerError,
-    RequestFailed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsageWindowKind {
-    Session,
-    Weekly,
-}
+pub use crate::models::{PollError, UsageWindowKind};
 
 impl PollError {
     pub fn category(self) -> &'static str {
@@ -54,6 +39,7 @@ impl PollError {
             Self::RateLimited => "rate_limited",
             Self::ServerError => "server_error",
             Self::RequestFailed => "invalid_response",
+            Self::NoWindows => "missing_windows",
         }
     }
 }
@@ -62,6 +48,7 @@ impl PollError {
 pub enum CredentialWatchMode {
     ActiveSource,
     AllSources,
+    Codex,
     Antigravity,
 }
 
@@ -75,7 +62,7 @@ struct UsageResponse {
 
 #[derive(Deserialize)]
 struct UsageBucket {
-    utilization: f64,
+    utilization: Option<f64>,
     resets_at: Option<String>,
 }
 
@@ -92,19 +79,22 @@ struct CodexTokenData {
 
 #[derive(Deserialize)]
 struct CodexUsageResponse {
-    rate_limit: Option<Option<Box<CodexRateLimitDetails>>>,
+    rate_limit: Option<CodexRateLimitDetails>,
 }
 
 #[derive(Deserialize)]
 struct CodexRateLimitDetails {
-    primary_window: Option<Option<Box<CodexRateLimitWindow>>>,
-    secondary_window: Option<Option<Box<CodexRateLimitWindow>>>,
+    primary_window: Option<CodexRateLimitWindow>,
+    secondary_window: Option<CodexRateLimitWindow>,
 }
 
 #[derive(Deserialize)]
 struct CodexRateLimitWindow {
-    used_percent: f64,
-    reset_at: i64,
+    // Keep an invalid field from hiding a valid sibling window.
+    #[serde(default)]
+    used_percent: serde_json::Value,
+    #[serde(default)]
+    reset_at: serde_json::Value,
     limit_window_seconds: Option<u64>,
 }
 
@@ -198,19 +188,38 @@ extern "system" {
     fn CredFree(buffer: *mut c_void);
 }
 
-pub fn poll(
-    show_claude_code: bool,
-    show_codex: bool,
-    show_antigravity: bool,
-) -> Result<AppUsageData, PollError> {
-    poll_with(
-        show_claude_code,
-        show_codex,
-        show_antigravity,
-        poll_claude_code,
-        poll_codex,
-        poll_antigravity,
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Provider {
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Antigravity];
+
+    pub fn poll(self, allow_model_calls: impl Fn() -> bool) -> Result<UsageData, PollError> {
+        match self {
+            Self::Claude => poll_claude_code(allow_model_calls),
+            Self::Codex => poll_codex(allow_model_calls),
+            Self::Antigravity => poll_antigravity(),
+        }
+    }
+
+    pub fn watch(self, error: PollError) -> Option<CredentialWatchMode> {
+        if !matches!(
+            error,
+            PollError::AuthRequired | PollError::TokenExpired | PollError::NoCredentials
+        ) {
+            return None;
+        }
+        Some(match self {
+            Self::Codex => CredentialWatchMode::Codex,
+            Self::Antigravity => CredentialWatchMode::Antigravity,
+            Self::Claude if error == PollError::NoCredentials => CredentialWatchMode::AllSources,
+            Self::Claude => CredentialWatchMode::ActiveSource,
+        })
+    }
 }
 
 /// Whether Claude Code CLI credentials are available from a supported source.
@@ -219,62 +228,7 @@ pub fn claude_code_credentials_available() -> bool {
     read_first_credentials().is_some()
 }
 
-fn poll_with(
-    show_claude_code: bool,
-    show_codex: bool,
-    show_antigravity: bool,
-    mut poll_claude_code: impl FnMut() -> Result<UsageData, PollError>,
-    mut poll_codex: impl FnMut() -> Result<UsageData, PollError>,
-    mut poll_antigravity: impl FnMut() -> Result<UsageData, PollError>,
-) -> Result<AppUsageData, PollError> {
-    let mut data = AppUsageData::default();
-    let mut first_error = None;
-    let active_provider_count = show_claude_code as u8 + show_codex as u8 + show_antigravity as u8;
-
-    if show_claude_code {
-        match poll_claude_code() {
-            Ok(claude_code) => data.claude_code = Some(claude_code),
-            Err(error) => {
-                if active_provider_count > 1 {
-                    diagnose::log(format!("Claude Code usage poll failed: {error:?}"));
-                }
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if show_codex {
-        match poll_codex() {
-            Ok(codex) => data.codex = Some(codex),
-            Err(error) => {
-                if active_provider_count > 1 {
-                    diagnose::log(format!("Codex usage poll failed: {error:?}"));
-                }
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if show_antigravity {
-        match poll_antigravity() {
-            Ok(antigravity) => data.antigravity = Some(antigravity),
-            Err(error) => {
-                if active_provider_count > 1 {
-                    diagnose::log(format!("Antigravity usage poll failed: {error:?}"));
-                }
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-
-    if data.claude_code.is_none() && data.codex.is_none() && data.antigravity.is_none() {
-        Err(first_error.unwrap_or(PollError::RequestFailed))
-    } else {
-        Ok(data)
-    }
-}
-
-fn poll_claude_code() -> Result<UsageData, PollError> {
+fn poll_claude_code(allow_model_calls: impl Fn() -> bool) -> Result<UsageData, PollError> {
     let creds = match read_first_credentials() {
         Some(c) => c,
         None => {
@@ -283,12 +237,27 @@ fn poll_claude_code() -> Result<UsageData, PollError> {
         }
     };
 
-    let creds = refresh_or_fallback(creds)?;
+    let creds = refresh_or_fallback(
+        creds,
+        allow_model_calls(),
+        |source| {
+            if !allow_model_calls() {
+                return None;
+            }
+            cli_refresh_token(source);
+            read_credentials_from_source(source)
+        },
+        read_next_credentials_after,
+    )?;
 
-    fetch_usage_with_fallback(&creds.access_token)
+    fetch_usage_with_fallback(
+        try_usage_endpoint(&creds.access_token),
+        allow_model_calls(),
+        || fetch_usage_via_messages(&creds.access_token, allow_model_calls),
+    )
 }
 
-fn poll_codex() -> Result<UsageData, PollError> {
+fn poll_codex(allow_model_calls: impl Fn() -> bool) -> Result<UsageData, PollError> {
     let creds = match read_codex_credentials() {
         Some(creds) => creds,
         None => {
@@ -297,14 +266,25 @@ fn poll_codex() -> Result<UsageData, PollError> {
         }
     };
 
-    match fetch_codex_usage(&creds.access_token, creds.account_id.as_deref()) {
-        Ok(data) => Ok(data),
-        Err(PollError::AuthRequired) => {
+    retry_codex_auth(
+        fetch_codex_usage(&creds.access_token, creds.account_id.as_deref()),
+        allow_model_calls(),
+        || {
             cli_refresh_codex_token();
             let refreshed = read_codex_credentials().ok_or(PollError::TokenExpired)?;
             fetch_codex_usage(&refreshed.access_token, refreshed.account_id.as_deref())
-        }
-        Err(error) => Err(error),
+        },
+    )
+}
+
+fn retry_codex_auth(
+    first: Result<UsageData, PollError>,
+    allow_model_calls: bool,
+    refresh: impl FnOnce() -> Result<UsageData, PollError>,
+) -> Result<UsageData, PollError> {
+    match first {
+        Err(PollError::AuthRequired) if allow_model_calls => refresh(),
+        result => result,
     }
 }
 
@@ -320,30 +300,22 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
     fetch_antigravity_usage(&creds.access_token)
 }
 
-fn refresh_or_fallback(mut creds: Credentials) -> Result<Credentials, PollError> {
-    loop {
-        if !is_token_expired(creds.expires_at) {
-            return Ok(creds);
+fn refresh_or_fallback(
+    mut creds: Credentials,
+    allow_model_calls: bool,
+    mut refresh: impl FnMut(&CredentialSource) -> Option<Credentials>,
+    mut next: impl FnMut(&CredentialSource) -> Option<Credentials>,
+) -> Result<Credentials, PollError> {
+    while is_token_expired(creds.expires_at) {
+        if allow_model_calls {
+            if let Some(valid) = refresh(&creds.source).filter(|c| !is_token_expired(c.expires_at))
+            {
+                return Ok(valid);
+            }
         }
-
-        let source = creds.source.clone();
-        cli_refresh_token(&source);
-
-        match read_credentials_from_source(&source) {
-            Some(refreshed) if !is_token_expired(refreshed.expires_at) => return Ok(refreshed),
-            Some(_) => diagnose::log(format!(
-                "credentials from {source:?} still expired after refresh attempt"
-            )),
-            None => diagnose::log(format!(
-                "credentials from {source:?} unavailable after refresh attempt"
-            )),
-        }
-
-        match read_next_credentials_after(&source) {
-            Some(next) => creds = next,
-            None => return Err(PollError::TokenExpired),
-        }
+        creds = next(&creds.source).ok_or(PollError::TokenExpired)?;
     }
+    Ok(creds)
 }
 
 /// Invoke the Claude CLI with a minimal prompt to force its internal
@@ -622,6 +594,11 @@ pub fn credential_watch_snapshot(mode: CredentialWatchMode) -> CredentialWatchSn
             .map(|creds| vec![creds.source])
             .unwrap_or_else(all_known_credential_sources),
         CredentialWatchMode::AllSources => all_known_credential_sources(),
+        CredentialWatchMode::Codex => {
+            return codex_auth_path()
+                .map(|p| vec![windows_credential_watch_signature(&p)])
+                .unwrap_or_default()
+        }
         CredentialWatchMode::Antigravity => unreachable!(),
     };
 
@@ -676,7 +653,7 @@ fn windows_credential_watch_signature(path: &PathBuf) -> String {
                 .modified()
                 .ok()
                 .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-                .map(|value| value.as_secs())
+                .map(|value| value.as_nanos())
                 .unwrap_or(0);
             format!("{key}|present|{}|{modified}", metadata.len())
         }
@@ -712,34 +689,50 @@ fn wsl_credential_watch_signature(distro: &str) -> Option<String> {
     Some(format!("wsl:{distro}|{state}"))
 }
 
-fn fetch_usage_with_fallback(token: &str) -> Result<UsageData, PollError> {
-    // Try the dedicated usage endpoint first
-    match try_usage_endpoint(token)? {
-        Some(data) => {
-            // If reset timers are missing, fill them in from the Messages API
-            if data.session.resets_at.is_none() || data.weekly.resets_at.is_none() {
-                if let Ok(fallback) = fetch_usage_via_messages(token) {
-                    let mut merged = data;
-                    if merged.session.resets_at.is_none() {
-                        merged.session.resets_at = fallback.session.resets_at;
+fn fetch_usage_with_fallback(
+    usage: Result<Option<UsageData>, PollError>,
+    allow_model_calls: bool,
+    messages: impl FnOnce() -> Result<UsageData, PollError>,
+) -> Result<UsageData, PollError> {
+    // A transport error or 429 must not cause a second, billable request.
+    let Some(mut data) = usage? else {
+        return if allow_model_calls {
+            messages()
+        } else {
+            Err(PollError::RequestFailed)
+        };
+    };
+    let missing_reset =
+        |section: &UsageSection| section.percentage.is_some() && section.resets_at.is_none();
+    if allow_model_calls && (missing_reset(&data.session) || missing_reset(&data.weekly)) {
+        match messages() {
+            Ok(fallback) => {
+                data.retry_error = fallback.retry_error;
+                for (primary, extra) in [
+                    (&mut data.session, fallback.session),
+                    (&mut data.weekly, fallback.weekly),
+                ] {
+                    if missing_reset(primary) {
+                        primary.resets_at = extra.resets_at;
+                        if fallback.retry_error == Some(PollError::RateLimited)
+                            && extra.remaining() == Some(0.0)
+                        {
+                            primary.percentage = extra.percentage;
+                        }
                     }
-                    if merged.weekly.resets_at.is_none() {
-                        merged.weekly.resets_at = fallback.weekly.resets_at;
-                    }
-                    return Ok(merged);
                 }
             }
-            return Ok(data);
+            Err(
+                e @ (PollError::RateLimited
+                | PollError::NetworkUnavailable
+                | PollError::ServerError),
+            ) => {
+                data.retry_error = Some(e);
+            }
+            Err(_) => {} // A failed supplement cannot invalidate the primary reading.
         }
-        None => {}
     }
-
-    // Fall back to Messages API with rate limit headers
-    let result = fetch_usage_via_messages(token);
-    if result.is_err() {
-        diagnose::log("usage endpoint and Messages API fallback both failed");
-    }
-    result
+    Ok(data)
 }
 
 fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
@@ -758,33 +751,38 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
             ));
             return Err(PollError::AuthRequired);
         }
-        Err(_) => return Ok(None),
+        Err(ureq::Error::Status(404 | 405, _)) => return Ok(None),
+        Err(error) => return Err(classify_ureq_error(&error)),
     };
 
     let response: UsageResponse = match resp.into_json() {
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
-    let mut data = UsageData::default();
-
-    if let Some(bucket) = &response.five_hour {
-        data.session.percentage = bucket.utilization;
-        data.session.resets_at = parse_iso8601(bucket.resets_at.as_deref());
+    let section = |bucket: Option<UsageBucket>| {
+        bucket
+            .map(|b| UsageSection::new(b.utilization, parse_iso8601(b.resets_at.as_deref())))
+            .unwrap_or_default()
+    };
+    Ok(UsageData {
+        session: section(response.five_hour),
+        weekly: section(response.seven_day),
+        ..UsageData::default()
     }
-
-    if let Some(bucket) = &response.seven_day {
-        data.weekly.percentage = bucket.utilization;
-        data.weekly.resets_at = parse_iso8601(bucket.resets_at.as_deref());
-    }
-
-    Ok(Some(data))
+    .available())
 }
 
-fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
+fn fetch_usage_via_messages(
+    token: &str,
+    allow_model_calls: impl Fn() -> bool,
+) -> Result<UsageData, PollError> {
     let agent = build_agent()?;
     let mut last_error = PollError::RequestFailed;
 
     for model in MODEL_FALLBACK_CHAIN {
+        if !allow_model_calls() {
+            return Err(last_error);
+        }
         let body = serde_json::json!({
             "model": model,
             "max_tokens": 1,
@@ -805,14 +803,13 @@ fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
                 ));
                 return Err(PollError::AuthRequired);
             }
+            Err(ureq::Error::Status(429, resp)) => return rate_limited_usage(&resp),
+            Err(ureq::Error::Status(500..=599, _)) => return Err(PollError::ServerError),
             Err(ureq::Error::Status(code, resp)) => {
                 last_error = classify_http_status(code);
                 resp
             }
-            Err(error) => {
-                last_error = classify_ureq_error(&error);
-                continue;
-            }
+            Err(error) => return Err(classify_ureq_error(&error)),
         };
 
         let h5 = response.header("anthropic-ratelimit-unified-5h-utilization");
@@ -820,49 +817,53 @@ fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
         let hs = response.header("anthropic-ratelimit-unified-status");
 
         if h5.is_some() || h7.is_some() || hs.is_some() {
-            return Ok(parse_rate_limit_headers(&response));
+            return parse_rate_limit_headers(&response)
+                .available()
+                .ok_or(PollError::RequestFailed);
         }
     }
 
     Err(last_error)
 }
 
+// A rejected request can carry the only reliable indication of an
+// exhausted window. Keep it without trying another model or skipping backoff.
+fn rate_limited_usage(response: &ureq::Response) -> Result<UsageData, PollError> {
+    let mut data = parse_rate_limit_headers(response)
+        .available()
+        .ok_or(PollError::RateLimited)?;
+    data.retry_error = Some(PollError::RateLimited);
+    Ok(data)
+}
+
 fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
-    let mut data = UsageData::default();
+    let mut session = get_header_f64(response, "anthropic-ratelimit-unified-5h-utilization");
+    let mut weekly = get_header_f64(response, "anthropic-ratelimit-unified-7d-utilization");
+    let mut session_reset = get_header_i64(response, "anthropic-ratelimit-unified-5h-reset");
+    let mut weekly_reset = get_header_i64(response, "anthropic-ratelimit-unified-7d-reset");
 
-    data.session.percentage =
-        get_header_f64(response, "anthropic-ratelimit-unified-5h-utilization") * 100.0;
-    data.session.resets_at = unix_to_system_time(get_header_i64(
-        response,
-        "anthropic-ratelimit-unified-5h-reset",
-    ));
-
-    data.weekly.percentage =
-        get_header_f64(response, "anthropic-ratelimit-unified-7d-utilization") * 100.0;
-    data.weekly.resets_at = unix_to_system_time(get_header_i64(
-        response,
-        "anthropic-ratelimit-unified-7d-reset",
-    ));
-
-    let overall_reset = get_header_i64(response, "anthropic-ratelimit-unified-reset");
-
-    if data.session.percentage == 0.0 && data.weekly.percentage == 0.0 {
-        let status = response.header("anthropic-ratelimit-unified-status");
-        if status == Some("rejected") {
-            let claim = response.header("anthropic-ratelimit-unified-representative-claim");
-            match claim {
-                Some("five_hour") => data.session.percentage = 100.0,
-                Some("seven_day") => data.weekly.percentage = 100.0,
-                _ => {}
+    if response.header("anthropic-ratelimit-unified-status") == Some("rejected") {
+        let overall = get_header_i64(response, "anthropic-ratelimit-unified-reset");
+        match response.header("anthropic-ratelimit-unified-representative-claim") {
+            Some("five_hour") if session.unwrap_or_default() == 0.0 => {
+                session = Some(1.0);
+                session_reset = session_reset.or(overall);
             }
-        }
-
-        if data.session.resets_at.is_none() && overall_reset.is_some() {
-            data.session.resets_at = unix_to_system_time(overall_reset);
+            Some("seven_day") if weekly.unwrap_or_default() == 0.0 => {
+                weekly = Some(1.0);
+                weekly_reset = weekly_reset.or(overall);
+            }
+            _ => {}
         }
     }
-
-    data
+    UsageData {
+        session: UsageSection::new(
+            session.map(|n| n * 100.0),
+            unix_to_system_time(session_reset),
+        ),
+        weekly: UsageSection::new(weekly.map(|n| n * 100.0), unix_to_system_time(weekly_reset)),
+        ..UsageData::default()
+    }
 }
 
 fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData, PollError> {
@@ -893,52 +894,44 @@ fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData,
         }
     };
 
-    codex_usage_from_response(response).ok_or(PollError::RequestFailed)
+    codex_usage_from_response(response, account_id).ok_or(PollError::NoWindows)
 }
 
-fn codex_usage_from_response(response: CodexUsageResponse) -> Option<UsageData> {
-    let details = *response.rate_limit.flatten()?;
-    let mut data = UsageData::default();
-    let mut has_session = false;
-    let mut has_weekly = false;
-
-    let primary = details.primary_window.flatten();
-    let secondary = details.secondary_window.flatten();
-
-    for window in [primary.as_deref(), secondary.as_deref()]
-        .into_iter()
-        .flatten()
-    {
+fn codex_usage_from_response(
+    response: CodexUsageResponse,
+    account_id: Option<&str>,
+) -> Option<UsageData> {
+    let details = response.rate_limit?;
+    let mut data = UsageData {
+        codex_account: CodexAccount::from_id(account_id),
+        ..UsageData::default()
+    };
+    let primary = details.primary_window.as_ref();
+    let secondary = details.secondary_window.as_ref();
+    for window in [primary, secondary].into_iter().flatten() {
         match codex_window_kind(window) {
-            Some(UsageWindowKind::Session) if !has_session => {
+            Some(UsageWindowKind::Session) if data.session.percentage.is_none() => {
                 data.session = codex_section_from_window(window);
-                has_session = true;
             }
-            Some(UsageWindowKind::Weekly) if !has_weekly => {
+            Some(UsageWindowKind::Weekly) if data.weekly.percentage.is_none() => {
                 data.weekly = codex_section_from_window(window);
-                has_weekly = true;
             }
             _ => {}
         }
     }
 
-    // Older responses did not include a window duration. Preserve their
-    // positional meaning while avoiding overwriting a duration-classified
-    // window from the newer response shape.
-    if let Some(window) = primary
-        .as_deref()
-        .filter(|window| window.limit_window_seconds.is_none() && !has_session)
+    // Legacy responses had no durations. Prefer an explicit duration above.
+    if let Some(window) =
+        primary.filter(|w| w.limit_window_seconds.is_none() && data.session.percentage.is_none())
     {
         data.session = codex_section_from_window(window);
     }
-    if let Some(window) = secondary
-        .as_deref()
-        .filter(|window| window.limit_window_seconds.is_none() && !has_weekly)
+    if let Some(window) =
+        secondary.filter(|w| w.limit_window_seconds.is_none() && data.weekly.percentage.is_none())
     {
         data.weekly = codex_section_from_window(window);
     }
-
-    Some(data)
+    data.available()
 }
 
 fn codex_window_kind(window: &CodexRateLimitWindow) -> Option<UsageWindowKind> {
@@ -952,10 +945,10 @@ fn codex_window_kind(window: &CodexRateLimitWindow) -> Option<UsageWindowKind> {
 }
 
 fn codex_section_from_window(window: &CodexRateLimitWindow) -> UsageSection {
-    UsageSection {
-        percentage: window.used_percent,
-        resets_at: unix_to_system_time(Some(window.reset_at)),
-    }
+    UsageSection::new(
+        window.used_percent.as_f64(),
+        unix_to_system_time(window.reset_at.as_i64()),
+    )
 }
 
 fn antigravity_credential_watch_signature() -> String {
@@ -980,6 +973,7 @@ fn fetch_antigravity_usage(token: &str) -> Result<UsageData, PollError> {
         match fetch_antigravity_usage_from_endpoint(base_url, token) {
             Ok(data) => return Ok(data),
             Err(PollError::AuthRequired) => auth_error = true,
+            Err(PollError::RateLimited) => return Err(PollError::RateLimited),
             Err(error) => last_error = error,
         }
     }
@@ -999,7 +993,7 @@ fn fetch_antigravity_usage_from_endpoint(
     if let Some(project) = project.as_deref() {
         match fetch_antigravity_quota_summary(base_url, token, project) {
             Ok(data) => return Ok(data),
-            Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
+            Err(e @ (PollError::AuthRequired | PollError::RateLimited)) => return Err(e),
             Err(error) => diagnose::log(format!(
                 "Antigravity retrieveUserQuotaSummary failed, falling back to model quota: {error:?}"
             )),
@@ -1009,7 +1003,11 @@ fn fetch_antigravity_usage_from_endpoint(
     let session = fetch_antigravity_model_quota(base_url, token, project.as_deref())?;
     let weekly = UsageSection::default();
 
-    Ok(UsageData { session, weekly })
+    Ok(UsageData {
+        session,
+        weekly,
+        ..UsageData::default()
+    })
 }
 
 fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<String>, PollError> {
@@ -1131,9 +1129,11 @@ fn fetch_antigravity_quota_summary(
 }
 
 fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSection> {
-    let remaining = quota.remaining_fraction?.clamp(0.0, 1.0);
+    let remaining = quota
+        .remaining_fraction
+        .filter(|n| (0.0..=1.0).contains(n))?;
     Some(UsageSection {
-        percentage: (1.0 - remaining) * 100.0,
+        percentage: Some((1.0 - remaining) * 100.0),
         resets_at: parse_iso8601(quota.reset_time.as_deref()),
     })
 }
@@ -1141,9 +1141,11 @@ fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSe
 fn antigravity_section_from_summary_bucket(
     bucket: &AntigravityQuotaSummaryBucket,
 ) -> Option<UsageSection> {
-    let remaining = bucket.remaining_fraction?.clamp(0.0, 1.0);
+    let remaining = bucket
+        .remaining_fraction
+        .filter(|n| (0.0..=1.0).contains(n))?;
     Some(UsageSection {
-        percentage: (1.0 - remaining) * 100.0,
+        percentage: Some((1.0 - remaining) * 100.0),
         resets_at: parse_iso8601(bucket.reset_time.as_deref()),
     })
 }
@@ -1235,11 +1237,8 @@ fn is_antigravity_display_model(model: &str) -> bool {
         || model.starts_with("imagen")
 }
 
-fn get_header_f64(response: &ureq::Response, name: &str) -> f64 {
-    response
-        .header(name)
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0)
+fn get_header_f64(response: &ureq::Response, name: &str) -> Option<f64> {
+    response.header(name).and_then(|s| s.parse::<f64>().ok())
 }
 
 fn get_header_i64(response: &ureq::Response, name: &str) -> Option<i64> {
@@ -1251,7 +1250,7 @@ fn unix_to_system_time(unix_secs: Option<i64>) -> Option<SystemTime> {
     if secs < 0 {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
 }
 
 struct Credentials {
@@ -1313,11 +1312,17 @@ fn read_credentials_from_source(source: &CredentialSource) -> Option<Credentials
 }
 
 fn codex_auth_path() -> Option<PathBuf> {
-    if let Some(codex_home) = std::env::var_os("CODEX_HOME").map(PathBuf::from) {
-        return Some(codex_home.join("auth.json"));
-    }
+    codex_auth_path_from(
+        std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        dirs::home_dir(),
+    )
+}
 
-    Some(dirs::home_dir()?.join(".codex").join("auth.json"))
+fn codex_auth_path_from(config: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let directory = config
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| home.map(|dir| dir.join(".codex")))?;
+    Some(directory.join("auth.json"))
 }
 
 fn read_codex_credentials() -> Option<CodexTokenData> {
@@ -1587,6 +1592,14 @@ fn parse_datetime_to_unix(s: &str, _fmt: &str) -> Result<u64, ()> {
     let min: u64 = time_parts[1].parse().map_err(|_| ())?;
     let sec: u64 = time_parts[2].parse().map_err(|_| ())?;
 
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour >= 24
+        || min >= 60
+        || sec >= 60
+    {
+        return Err(());
+    }
     // Days from year (using a simplified calculation for dates after 1970)
     let mut days: u64 = 0;
     for y in 1970..year {
@@ -1594,6 +1607,10 @@ fn parse_datetime_to_unix(s: &str, _fmt: &str) -> Result<u64, ()> {
     }
 
     let month_days = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let max_day = month_days[month as usize] + u64::from(month == 2 && is_leap(year));
+    if !(1..=max_day).contains(&day) {
+        return Err(());
+    }
     for m in 1..month {
         days += month_days[m as usize];
         if m == 2 && is_leap(year) {
@@ -1616,11 +1633,14 @@ pub fn format_line(
     show_remaining_in_chinese: bool,
     window: UsageWindowKind,
 ) -> String {
+    let Some(remaining) = section.remaining() else {
+        return "--".to_string();
+    };
     if show_remaining_in_chinese {
-        return format_simplified_chinese_line(section, window);
+        return format_simplified_chinese_line(section, remaining, window);
     }
 
-    let pct = format!("{:.0}%", remaining_percentage(section.percentage));
+    let pct = format!("{remaining:.0}%");
     let cd = format_countdown(section.resets_at, strings);
     if cd.is_empty() {
         pct
@@ -1629,8 +1649,11 @@ pub fn format_line(
     }
 }
 
-fn format_simplified_chinese_line(section: &UsageSection, window: UsageWindowKind) -> String {
-    let remaining = remaining_percentage(section.percentage);
+fn format_simplified_chinese_line(
+    section: &UsageSection,
+    remaining: f64,
+    window: UsageWindowKind,
+) -> String {
     let reset = section
         .resets_at
         .and_then(native_interop::system_time_to_local);
@@ -1720,22 +1743,104 @@ fn time_until_display_change_from_secs(total_secs: u64) -> Duration {
     Duration::from_secs(total_secs.saturating_sub(current_bucket_start) + 1)
 }
 
-/// Returns true if either section has reached "now" (reset time has passed).
-pub fn is_past_reset(data: &UsageData) -> bool {
-    let now = SystemTime::now();
-    let past = |s: &UsageSection| matches!(s.resets_at, Some(t) if now.duration_since(t).is_ok());
-    past(&data.session) || past(&data.weekly)
-}
-
-pub fn app_is_past_reset(data: &AppUsageData) -> bool {
-    data.claude_code.as_ref().is_some_and(is_past_reset)
-        || data.codex.as_ref().is_some_and(is_past_reset)
-        || data.antigravity.as_ref().is_some_and(is_past_reset)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_calls_require_explicit_opt_in_and_a_matching_failure() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let model = || {
+            calls.set(calls.get() + 1);
+            Ok(usage_with_session_percent(1.))
+        };
+        let expired = || Credentials {
+            access_token: String::new(),
+            expires_at: Some(0),
+            source: CredentialSource::Windows(PathBuf::new()),
+        };
+        let cli = |_: &CredentialSource| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(
+            retry_codex_auth(Err(PollError::AuthRequired), false, model).unwrap_err(),
+            PollError::AuthRequired
+        );
+        assert!(refresh_or_fallback(expired(), false, cli, |_| None).is_err());
+        assert!(fetch_usage_with_fallback(Ok(None), false, model).is_err());
+        assert!(
+            fetch_usage_with_fallback(Ok(Some(usage_with_session_percent(5.))), false, model)
+                .is_ok()
+        );
+        for error in [
+            PollError::RateLimited,
+            PollError::NetworkUnavailable,
+            PollError::ServerError,
+        ] {
+            assert_eq!(
+                retry_codex_auth(Err(error), true, model).unwrap_err(),
+                error
+            );
+            assert_eq!(
+                fetch_usage_with_fallback(Err(error), true, model).unwrap_err(),
+                error
+            );
+        }
+        let mut valid = usage_with_session_percent(5.);
+        valid.session.resets_at = Some(UNIX_EPOCH);
+        assert!(fetch_usage_with_fallback(Ok(Some(valid)), true, model).is_ok());
+        assert_eq!(calls.get(), 0);
+        assert!(retry_codex_auth(Err(PollError::AuthRequired), true, model).is_ok());
+        assert!(refresh_or_fallback(expired(), true, cli, |_| None).is_err());
+        assert!(fetch_usage_with_fallback(Ok(None), true, model).is_ok());
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn messages_429_keeps_exhaustion_headers_and_backs_off_even_for_supplements() {
+        let response: ureq::Response = concat!(
+            "HTTP/1.1 429 Too Many Requests\r\n",
+            "anthropic-ratelimit-unified-status: rejected\r\n",
+            "anthropic-ratelimit-unified-representative-claim: five_hour\r\n",
+            "anthropic-ratelimit-unified-reset: 2000000300\r\n",
+            "anthropic-ratelimit-unified-7d-utilization: 0.25\r\n\r\n",
+        )
+        .parse()
+        .unwrap();
+        let messages = || rate_limited_usage(&response);
+        let exhausted = fetch_usage_with_fallback(Ok(None), true, messages).unwrap();
+        assert_eq!(exhausted.session.remaining(), Some(0.));
+        assert_eq!(
+            exhausted.session.resets_at,
+            unix_to_system_time(Some(2_000_000_300))
+        );
+        assert_eq!(exhausted.weekly.remaining(), Some(75.));
+        assert_eq!(exhausted.retry_error, Some(PollError::RateLimited));
+
+        let mut partial = usage_with_session_percent(95.);
+        partial.weekly = UsageSection::new(Some(42.), Some(UNIX_EPOCH));
+        let supplement = fetch_usage_with_fallback(Ok(Some(partial)), true, messages).unwrap();
+        assert_eq!(supplement.session, exhausted.session);
+        assert_eq!(supplement.weekly, partial.weekly);
+        assert_eq!(supplement.retry_error, Some(PollError::RateLimited));
+
+        let empty = ureq::Response::new(429, "Too Many Requests", "").unwrap();
+        assert_eq!(
+            rate_limited_usage(&empty).unwrap_err(),
+            PollError::RateLimited
+        );
+        for error in [
+            PollError::RateLimited,
+            PollError::ServerError,
+            PollError::NetworkUnavailable,
+        ] {
+            let data = fetch_usage_with_fallback(Ok(Some(partial)), true, || Err(error)).unwrap();
+            assert_eq!(data.session, partial.session);
+            assert_eq!(data.retry_error, Some(error));
+        }
+    }
 
     #[test]
     fn claude_credentials_path_honors_custom_config_directory() {
@@ -1755,10 +1860,10 @@ mod tests {
     fn usage_with_session_percent(percentage: f64) -> UsageData {
         UsageData {
             session: UsageSection {
-                percentage,
+                percentage: Some(percentage),
                 resets_at: None,
             },
-            weekly: UsageSection::default(),
+            ..UsageData::default()
         }
     }
 
@@ -1767,6 +1872,32 @@ mod tests {
         assert_eq!(remaining_percentage(30.0), 70.0);
         assert_eq!(remaining_percentage(-5.0), 100.0);
         assert_eq!(remaining_percentage(120.0), 0.0);
+    }
+
+    #[test]
+    fn codex_account_scope_follows_the_requested_account_not_the_login_token() {
+        let parse = |account_id: &str, token: &str| {
+            let auth: CodexAuthFile = serde_json::from_value(serde_json::json!({
+                "tokens": {"account_id":account_id, "access_token":token}
+            }))
+            .unwrap();
+            let creds = auth.tokens.unwrap();
+            let response = serde_json::from_value(serde_json::json!({
+                "rate_limit":{"primary_window":{"used_percent":20}}
+            }))
+            .unwrap();
+            codex_usage_from_response(response, creds.account_id.as_deref())
+                .unwrap()
+                .codex_account
+        };
+        let a = parse("example-account-a", "first");
+        assert!(a.is_some());
+        assert_eq!(a, parse("example-account-a", "refreshed"));
+        assert_ne!(a, parse("example-account-b", "first"));
+        assert_eq!(parse("   ", "first"), None);
+        assert_eq!(CodexAccount::from_id(None), None);
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(!json.contains("example-account-a") && !json.contains("first"));
     }
 
     #[test]
@@ -1785,12 +1916,50 @@ mod tests {
         )
         .expect("weekly-only response should deserialize");
 
-        let usage = codex_usage_from_response(response).expect("rate limit should be available");
+        let usage =
+            codex_usage_from_response(response, None).expect("rate limit should be available");
 
-        assert_eq!(usage.session.percentage, 0.0);
+        assert_eq!(usage.session.percentage, None);
         assert!(usage.session.resets_at.is_none());
-        assert_eq!(usage.weekly.percentage, 21.0);
+        assert_eq!(usage.weekly.percentage, Some(21.0));
         assert!(usage.weekly.resets_at.is_some());
+    }
+
+    #[test]
+    fn invalid_windows_never_create_a_full_quota_or_mask_a_valid_zero() {
+        let decode =
+            |value| codex_usage_from_response(serde_json::from_value(value).unwrap(), None);
+        for used in [
+            serde_json::json!(-1),
+            serde_json::json!(101),
+            serde_json::json!(null),
+            serde_json::json!("bad"),
+        ] {
+            let invalid = serde_json::json!({"used_percent": used, "reset_at": 100});
+            assert!(decode(serde_json::json!({"rate_limit":{"primary_window":invalid}})).is_none());
+            let data = decode(serde_json::json!({"rate_limit":{
+                "primary_window":invalid, "secondary_window":{"used_percent":0}
+            }}))
+            .unwrap();
+            assert_eq!(data.session, UsageSection::default());
+            assert_eq!(data.weekly.remaining(), Some(100.0));
+            assert_eq!(data.weekly.resets_at, None);
+            for language in crate::localization::LanguageId::ALL {
+                assert_eq!(
+                    format_line(
+                        &data.session,
+                        language.strings(),
+                        language == crate::localization::LanguageId::SimplifiedChinese,
+                        UsageWindowKind::Session
+                    ),
+                    "--"
+                );
+            }
+        }
+        assert!(decode(serde_json::json!({"rate_limit":{}})).is_none());
+        assert!(decode(serde_json::json!({"rate_limit":null})).is_none());
+        assert_eq!(UsageSection::new(Some(f64::NAN), None).remaining(), None);
+        assert_eq!(unix_to_system_time(Some(i64::MAX)), None);
     }
 
     #[test]
@@ -1811,10 +1980,11 @@ mod tests {
         )
         .expect("legacy response should deserialize");
 
-        let usage = codex_usage_from_response(response).expect("rate limit should be available");
+        let usage =
+            codex_usage_from_response(response, None).expect("rate limit should be available");
 
-        assert_eq!(usage.session.percentage, 18.0);
-        assert_eq!(usage.weekly.percentage, 33.0);
+        assert_eq!(usage.session.percentage, Some(18.0));
+        assert_eq!(usage.weekly.percentage, Some(33.0));
     }
 
     #[test]
@@ -1837,7 +2007,7 @@ mod tests {
         assert_eq!(strings.session_window, "5h");
         assert_eq!(strings.weekly_window, "7d");
         let section = UsageSection {
-            percentage: 30.0,
+            percentage: Some(30.0),
             resets_at: None,
         };
         assert_eq!(
@@ -1865,66 +2035,60 @@ mod tests {
     }
 
     #[test]
-    fn claude_failure_does_not_block_codex_when_both_are_enabled() {
-        let data = poll_with(
-            true,
-            true,
-            false,
-            || Err(PollError::AuthRequired),
-            || Ok(usage_with_session_percent(42.0)),
-            || unreachable!("antigravity is disabled"),
-        )
-        .expect("codex data should keep the poll successful");
-
-        assert!(data.claude_code.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, 42.0);
+    fn malformed_reset_dates_leave_the_percentage_available() {
+        for invalid in [
+            "2026-13-01T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+        ] {
+            assert_eq!(parse_iso8601(Some(invalid)), None);
+        }
+        assert!(parse_iso8601(Some("2028-02-29T11:17:13Z")).is_some());
     }
 
     #[test]
-    fn codex_failure_does_not_block_claude_when_both_are_enabled() {
-        let data = poll_with(
-            true,
-            true,
-            false,
-            || Ok(usage_with_session_percent(64.0)),
-            || Err(PollError::RequestFailed),
-            || unreachable!("antigravity is disabled"),
-        )
-        .expect("claude data should keep the poll successful");
-
-        assert_eq!(data.claude_code.unwrap().session.percentage, 64.0);
-        assert!(data.codex.is_none());
+    fn local_watch_notices_credential_creation_and_removal_without_reading_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "usage-watch-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = codex_auth_path_from(Some(dir.clone()), None).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let missing = windows_credential_watch_signature(&path);
+        std::fs::write(&path, b"{}").unwrap();
+        let present = windows_credential_watch_signature(&path);
+        assert_ne!(missing, present);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(windows_credential_watch_signature(&path), missing);
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
-    fn returns_first_error_when_no_enabled_provider_succeeds() {
-        let error = poll_with(
-            true,
-            true,
-            true,
-            || Err(PollError::AuthRequired),
-            || Err(PollError::RequestFailed),
-            || Err(PollError::NoCredentials),
-        )
-        .expect_err("all-provider failure should return an error");
-
-        assert_eq!(error, PollError::AuthRequired);
-    }
-
-    #[test]
-    fn antigravity_failure_does_not_block_codex_when_both_are_enabled() {
-        let data = poll_with(
-            false,
-            true,
-            true,
-            || unreachable!("claude code is disabled"),
-            || Ok(usage_with_session_percent(42.0)),
-            || Err(PollError::NoCredentials),
-        )
-        .expect("codex data should keep the poll successful");
-
-        assert!(data.antigravity.is_none());
-        assert_eq!(data.codex.unwrap().session.percentage, 42.0);
+    fn codex_watch_uses_the_login_path_with_or_without_codex_home() {
+        assert_eq!(
+            codex_auth_path_from(Some(PathBuf::from(r"D:\custom")), None),
+            Some(PathBuf::from(r"D:\custom\auth.json"))
+        );
+        assert_eq!(
+            codex_auth_path_from(Some(PathBuf::new()), Some(PathBuf::from(r"C:\Users\demo"))),
+            Some(PathBuf::from(r"C:\Users\demo\.codex\auth.json"))
+        );
+        for err in [
+            PollError::NoCredentials,
+            PollError::AuthRequired,
+            PollError::TokenExpired,
+        ] {
+            assert_eq!(Provider::Codex.watch(err), Some(CredentialWatchMode::Codex));
+            assert_eq!(
+                Provider::Antigravity.watch(err),
+                Some(CredentialWatchMode::Antigravity)
+            );
+        }
     }
 
     #[test]
@@ -1977,8 +2141,8 @@ mod tests {
         let usage =
             antigravity_usage_from_summary(response).expect("Gemini quota should be selected");
 
-        assert!((usage.weekly.percentage - 0.695705).abs() < 0.000001);
-        assert!((usage.session.percentage - 4.17425).abs() < 0.000001);
+        assert!((usage.weekly.percentage.unwrap() - 0.695705).abs() < 0.000001);
+        assert!((usage.session.percentage.unwrap() - 4.17425).abs() < 0.000001);
         assert!(usage.weekly.resets_at.is_some());
         assert!(usage.session.resets_at.is_some());
     }

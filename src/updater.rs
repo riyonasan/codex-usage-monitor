@@ -613,10 +613,7 @@ mod tests {
 
     #[test]
     fn updates_target_public_repository() {
-        assert_eq!(
-            github_repo().unwrap(),
-            ("riyonasan", "codex-usage-monitor")
-        );
+        assert_eq!(github_repo().unwrap(), ("riyonasan", "codex-usage-monitor"));
         assert_eq!(current_install_channel(), InstallChannel::Portable);
     }
 
