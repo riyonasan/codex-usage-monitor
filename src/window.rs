@@ -539,6 +539,15 @@ fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
     if !matches!(settings.alert_threshold_percent, 0 | 10 | 20 | 30) {
         settings.alert_threshold_percent = 0;
     }
+    // Prior versions stored provider:window:deadline. Attribute those
+    // notifications to the threshold saved with them before it can change.
+    if settings.alert_threshold_percent != 0 {
+        for key in &mut settings.notified_quota_windows {
+            if key.matches(':').count() == 2 {
+                *key = format!("{key}:{}", settings.alert_threshold_percent);
+            }
+        }
+    }
     settings.notified_quota_windows.sort();
     settings.notified_quota_windows.dedup();
     settings
@@ -630,10 +639,6 @@ struct QuotaAlert {
 
 fn collect_low_quota_alerts(state: &mut AppState, data: &AppUsageData) -> Vec<QuotaAlert> {
     let threshold = state.alert_threshold_percent;
-    if threshold == 0 {
-        return Vec::new();
-    }
-
     let strings = state.language.strings();
     let mut alerts = Vec::new();
     if state.show_claude_code {
@@ -724,6 +729,36 @@ fn append_provider_alerts(
     );
 }
 
+// All thresholds for one provider/window share one reset cycle. A missing
+// reset can be filled in later, including when the threshold has changed.
+fn alert_cycle(
+    notified: &mut BTreeSet<String>,
+    prefix: &str,
+    deadline: Option<u64>,
+    now: SystemTime,
+) -> String {
+    let current = deadline.or_else(|| {
+        let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        notified.iter().find_map(|key| {
+            let (reset, _) = key.strip_prefix(prefix)?.split_once(':')?;
+            reset.parse::<u64>().ok().filter(|&t| t > now)
+        })
+    });
+    let Some(reset) = current else {
+        let cycle = format!("{prefix}unknown:");
+        notified.retain(|k| !k.starts_with(prefix) || k.starts_with(&cycle));
+        return cycle;
+    };
+    let cycle = format!("{prefix}{reset}:");
+    for threshold in [10, 20, 30] {
+        if notified.remove(&format!("{prefix}unknown:{threshold}")) {
+            notified.insert(format!("{cycle}{threshold}"));
+        }
+    }
+    notified.retain(|k| !k.starts_with(prefix) || k.starts_with(&cycle));
+    cycle
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_quota_alert(
     alerts: &mut Vec<QuotaAlert>,
@@ -745,20 +780,14 @@ fn append_quota_alert(
         return;
     }
     let prefix = format!("{provider_key}:{window_key}:");
-    // A missing deadline alone is insufficient to retire a known cycle.
-    if section.resets_at.is_none() && notified.iter().any(|k| k.starts_with(&prefix)) {
-        return;
-    }
-    let reset_key = section
+    let deadline = section
         .resets_at
         .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-        .map(|value| value.as_secs().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let key = format!("{prefix}{reset_key}");
-    notified.retain(|existing| !existing.starts_with(&prefix) || existing == &key);
+        .map(|value| value.as_secs());
+    let cycle = alert_cycle(notified, &prefix, deadline, now);
 
     let remaining = remaining.round() as u8;
-    if remaining > threshold || !notified.insert(key) {
+    if threshold == 0 || remaining > threshold || !notified.insert(format!("{cycle}{threshold}")) {
         return;
     }
 
@@ -2661,7 +2690,7 @@ fn request_poll(hwnd: HWND, trigger: Trigger) {
 }
 
 fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
-    let (bytes, alerts, auth_notifications) = {
+    let (bytes, alerts, auth_notifications, notifications_changed) = {
         let mut state = lock_state();
         let Some(s) = state.as_mut() else {
             return false;
@@ -2681,7 +2710,9 @@ fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
         s.antigravity_weekly_percent = data.antigravity.and_then(|u| u.weekly.percentage);
         s.data = Some(data);
         refresh_usage_texts(s);
+        let previous_notifications = s.notified_quota_windows.clone();
         let alerts = collect_low_quota_alerts(s, &changes.fresh);
+        let notifications_changed = previous_notifications != s.notified_quota_windows;
         let strings = s.language.strings();
         let auth_notifications = changes
             .notify
@@ -2704,12 +2735,17 @@ fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
                 ),
             })
             .collect::<Vec<_>>();
-        (changes.history_bytes, alerts, auth_notifications)
+        (
+            changes.history_bytes,
+            alerts,
+            auth_notifications,
+            notifications_changed,
+        )
     };
     if let Some(bytes) = bytes {
         pace::History::save(&bytes);
     }
-    if !alerts.is_empty() {
+    if notifications_changed {
         save_state_settings();
     }
     for alert in alerts {
@@ -3424,10 +3460,7 @@ unsafe extern "system" fn wnd_proc(
                         let mut state = lock_state();
                         if let Some(s) = state.as_mut() {
                             s.alert_threshold_percent = threshold;
-                            if threshold == 0 {
-                                s.notified_quota_windows.clear();
-                                Vec::new()
-                            } else if let Some(data) = s.data {
+                            if let Some(data) = s.data {
                                 collect_low_quota_alerts(s, &data)
                             } else {
                                 Vec::new()
@@ -4778,7 +4811,7 @@ mod tests {
     #[test]
     fn expired_or_undated_low_balance_does_not_replace_a_known_notification() {
         let now = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
-        let original = BTreeSet::from(["codex:session:2000000500".to_owned()]);
+        let original = BTreeSet::from(["codex:session:2000000500:20".to_owned()]);
         let mut notified = original.clone();
         let mut alerts = Vec::new();
         for deadline in [None, Some(now), Some(now - Duration::from_secs(120))] {
@@ -4798,6 +4831,87 @@ mod tests {
         }
         assert!(alerts.is_empty());
         assert_eq!(notified, original);
+    }
+
+    fn notify_session(
+        notified: &mut BTreeSet<String>,
+        threshold: u8,
+        remaining: f64,
+        reset: Option<u64>,
+    ) -> bool {
+        let mut alerts = Vec::new();
+        append_quota_alert(
+            &mut alerts,
+            notified,
+            threshold,
+            LanguageId::Japanese,
+            tray_icon::TrayIconKind::Codex,
+            "codex",
+            "Codex",
+            "session",
+            "5h",
+            &crate::models::UsageSection::new(
+                Some(100. - remaining),
+                reset.map(|t| UNIX_EPOCH + Duration::from_secs(t)),
+            ),
+            UNIX_EPOCH,
+        );
+        !alerts.is_empty()
+    }
+
+    #[test]
+    fn alert_thresholds_are_independent_for_one_cycle_even_after_a_restart() {
+        let mut notified = BTreeSet::from(["claude:weekly:4000:20".to_owned()]);
+        assert!(notify_session(&mut notified, 20, 20., None));
+        assert!(!notify_session(&mut notified, 10, 15., Some(3000)));
+        assert!(notified.contains("codex:session:3000:20"));
+        assert!(!notify_session(&mut notified, 20, 15., Some(3000)));
+        assert!(notify_session(&mut notified, 10, 10., None));
+        assert!(!notify_session(&mut notified, 20, 10., Some(3000)));
+        assert!(!notify_session(&mut notified, 0, 0., Some(3000)));
+        let settings = SettingsFile {
+            alert_threshold_percent: 20,
+            notified_quota_windows: notified.into_iter().collect(),
+            ..SettingsFile::default()
+        };
+        let json = serde_json::to_vec(&settings).unwrap();
+        let saved = normalize_settings(serde_json::from_slice(&json).unwrap());
+        let mut notified = saved.notified_quota_windows.into_iter().collect();
+        for threshold in [20, 10] {
+            assert!(!notify_session(&mut notified, threshold, 5., Some(3000)));
+        }
+        assert!(notify_session(&mut notified, 20, 5., Some(6000)));
+        assert!(notify_session(&mut notified, 10, 5., Some(6000)));
+        assert!(notified.contains("claude:weekly:4000:20"));
+        assert_eq!(notified.len(), 3);
+    }
+
+    #[test]
+    fn unknown_deadline_promotes_all_thresholds_without_repeating_an_alert() {
+        let mut notified = BTreeSet::new();
+        for threshold in [20, 10] {
+            assert!(notify_session(&mut notified, threshold, 9., None));
+            assert!(!notify_session(&mut notified, threshold, 9., None));
+        }
+        for threshold in [20, 10] {
+            assert!(!notify_session(&mut notified, threshold, 9., Some(5000)));
+            assert!(notified.contains(&format!("codex:session:5000:{threshold}")));
+        }
+        assert_eq!(notified.len(), 2);
+    }
+
+    #[test]
+    fn legacy_alerts_migrate_to_the_saved_threshold() {
+        for reset in ["unknown", "5000"] {
+            let settings = normalize_settings(SettingsFile {
+                alert_threshold_percent: 20,
+                notified_quota_windows: vec![format!("codex:session:{reset}")],
+                ..SettingsFile::default()
+            });
+            let mut notified = settings.notified_quota_windows.into_iter().collect();
+            assert!(!notify_session(&mut notified, 20, 5., Some(5000)));
+            assert!(notify_session(&mut notified, 10, 5., Some(5000)));
+        }
     }
 
     #[test]
