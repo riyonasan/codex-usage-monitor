@@ -90,6 +90,7 @@ struct AppState {
     pace_snapshot: pace::Snapshot,
 
     poll_interval_ms: u32,
+    allow_model_calls: bool,
     retry_count: u32,
     force_notify_auth_error: bool,
     auth_error_paused_polling: bool,
@@ -135,6 +136,7 @@ const IDM_START_WITH_WINDOWS: u16 = 20;
 const IDM_RESET_POSITION: u16 = 30;
 const IDM_VERSION_ACTION: u16 = 31;
 const IDM_PACE_DETAILS: u16 = 32;
+const IDM_ALLOW_MODEL_CALLS: u16 = 33;
 const IDM_LANG_SYSTEM: u16 = 40;
 const IDM_LANG_ENGLISH: u16 = 41;
 const IDM_LANG_DUTCH: u16 = 42;
@@ -399,6 +401,8 @@ struct SettingsFile {
     taskbar_monitor_id: Option<String>,
     #[serde(default = "default_poll_interval")]
     poll_interval_ms: u32,
+    #[serde(default)]
+    allow_model_calls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -428,6 +432,7 @@ impl Default for SettingsFile {
             taskbar_index: 0,
             taskbar_monitor_id: None,
             poll_interval_ms: default_poll_interval(),
+            allow_model_calls: false,
             language: None,
             last_update_check_unix: None,
             widget_visible: true,
@@ -553,6 +558,7 @@ fn save_state_settings() {
             taskbar_index: s.taskbar_index,
             taskbar_monitor_id: s.taskbar_monitor_id.clone(),
             poll_interval_ms: s.poll_interval_ms,
+            allow_model_calls: s.allow_model_calls,
             language: s
                 .language_override
                 .map(|language| language.code().to_string()),
@@ -1889,6 +1895,7 @@ pub fn run() {
                 pace_history: pace::History::load(),
                 pace_snapshot: pace::Snapshot::default(),
                 poll_interval_ms: settings.poll_interval_ms,
+                allow_model_calls: settings.allow_model_calls,
                 retry_count: 0,
                 force_notify_auth_error: false,
                 auth_error_paused_polling: false,
@@ -2575,15 +2582,23 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
 
 fn do_poll(send_hwnd: SendHwnd) {
     let hwnd = send_hwnd.to_hwnd();
-    let (show_claude_code, show_codex, show_antigravity) = {
+    let (show_claude_code, show_codex, show_antigravity, allow_model_calls) = {
         let state = lock_state();
-        state
-            .as_ref()
-            .map(|s| (s.show_claude_code, s.show_codex, s.show_antigravity))
-            .unwrap_or((true, false, false))
+        let Some(s) = state.as_ref() else { return };
+        (
+            s.show_claude_code,
+            s.show_codex,
+            s.show_antigravity,
+            s.allow_model_calls,
+        )
     };
 
-    match poller::poll(show_claude_code, show_codex, show_antigravity) {
+    match poller::poll(
+        show_claude_code,
+        show_codex,
+        show_antigravity,
+        allow_model_calls,
+    ) {
         Ok(mut data) => {
             let mut history_bytes = None;
             let mut state = lock_state();
@@ -3506,6 +3521,12 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
+                IDM_ALLOW_MODEL_CALLS => {
+                    if let Some(s) = lock_state().as_mut() {
+                        s.allow_model_calls = !s.allow_model_calls;
+                    }
+                    save_state_settings();
+                }
                 IDM_START_WITH_WINDOWS => {
                     set_startup_enabled(!is_startup_enabled());
                 }
@@ -3709,6 +3730,7 @@ fn show_context_menu(hwnd: HWND) {
     unsafe {
         let (
             current_interval,
+            allow_model_calls,
             strings,
             language,
             language_override,
@@ -3728,6 +3750,7 @@ fn show_context_menu(hwnd: HWND) {
             match state.as_ref() {
                 Some(s) => (
                     s.poll_interval_ms,
+                    s.allow_model_calls,
                     s.language.strings(),
                     s.language,
                     s.language_override,
@@ -3745,6 +3768,7 @@ fn show_context_menu(hwnd: HWND) {
                 ),
                 None => (
                     POLL_15_MIN,
+                    false,
                     LanguageId::English.strings(),
                     LanguageId::English,
                     None,
@@ -3979,6 +4003,18 @@ fn show_context_menu(hwnd: HWND) {
 
         // Settings submenu
         let settings_menu = CreatePopupMenu().unwrap();
+
+        let model_call_label = native_interop::wide_str(strings.pace.allow_model);
+        let _ = AppendMenuW(
+            settings_menu,
+            if allow_model_calls {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            },
+            IDM_ALLOW_MODEL_CALLS as usize,
+            PCWSTR::from_raw(model_call_label.as_ptr()),
+        );
 
         let startup_str = native_interop::wide_str(strings.start_with_windows);
         let startup_flags = if is_startup_enabled() {
@@ -4753,6 +4789,19 @@ mod tests {
   "show_antigravity": false
 }}"#
         )
+    }
+
+    #[test]
+    fn model_execution_defaults_off_for_existing_settings_and_round_trips() {
+        assert!(!SettingsFile::default().allow_model_calls);
+        let mut settings: SettingsFile = serde_json::from_str(&test_settings_json("ja")).unwrap();
+        assert!(!settings.allow_model_calls);
+        settings.allow_model_calls = true;
+        let roundtrip: SettingsFile =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(roundtrip.allow_model_calls);
+        assert_eq!(roundtrip.language, settings.language);
+        assert_eq!(default_poll_interval(), 900_000);
     }
 
     #[test]

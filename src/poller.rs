@@ -201,13 +201,14 @@ pub fn poll(
     show_claude_code: bool,
     show_codex: bool,
     show_antigravity: bool,
+    allow_model_calls: bool,
 ) -> Result<AppUsageData, PollError> {
     poll_with(
         show_claude_code,
         show_codex,
         show_antigravity,
-        poll_claude_code,
-        poll_codex,
+        || poll_claude_code(allow_model_calls),
+        || poll_codex(allow_model_calls),
         poll_antigravity,
     )
 }
@@ -273,7 +274,7 @@ fn poll_with(
     }
 }
 
-fn poll_claude_code() -> Result<UsageData, PollError> {
+fn poll_claude_code(allow_model_calls: bool) -> Result<UsageData, PollError> {
     let creds = match read_first_credentials() {
         Some(c) => c,
         None => {
@@ -282,12 +283,24 @@ fn poll_claude_code() -> Result<UsageData, PollError> {
         }
     };
 
-    let creds = refresh_or_fallback(creds)?;
+    let creds = refresh_or_fallback(
+        creds,
+        allow_model_calls,
+        |source| {
+            cli_refresh_token(source);
+            read_credentials_from_source(source)
+        },
+        read_next_credentials_after,
+    )?;
 
-    fetch_usage_with_fallback(&creds.access_token)
+    fetch_usage_with_fallback(
+        try_usage_endpoint(&creds.access_token),
+        allow_model_calls,
+        || fetch_usage_via_messages(&creds.access_token),
+    )
 }
 
-fn poll_codex() -> Result<UsageData, PollError> {
+fn poll_codex(allow_model_calls: bool) -> Result<UsageData, PollError> {
     let creds = match read_codex_credentials() {
         Some(creds) => creds,
         None => {
@@ -296,14 +309,25 @@ fn poll_codex() -> Result<UsageData, PollError> {
         }
     };
 
-    match fetch_codex_usage(&creds.access_token, creds.account_id.as_deref()) {
-        Ok(data) => Ok(data),
-        Err(PollError::AuthRequired) => {
+    retry_codex_auth(
+        fetch_codex_usage(&creds.access_token, creds.account_id.as_deref()),
+        allow_model_calls,
+        || {
             cli_refresh_codex_token();
             let refreshed = read_codex_credentials().ok_or(PollError::TokenExpired)?;
             fetch_codex_usage(&refreshed.access_token, refreshed.account_id.as_deref())
-        }
-        Err(error) => Err(error),
+        },
+    )
+}
+
+fn retry_codex_auth(
+    first: Result<UsageData, PollError>,
+    allow_model_calls: bool,
+    refresh: impl FnOnce() -> Result<UsageData, PollError>,
+) -> Result<UsageData, PollError> {
+    match first {
+        Err(PollError::AuthRequired) if allow_model_calls => refresh(),
+        result => result,
     }
 }
 
@@ -319,30 +343,22 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
     fetch_antigravity_usage(&creds.access_token)
 }
 
-fn refresh_or_fallback(mut creds: Credentials) -> Result<Credentials, PollError> {
-    loop {
-        if !is_token_expired(creds.expires_at) {
-            return Ok(creds);
+fn refresh_or_fallback(
+    mut creds: Credentials,
+    allow_model_calls: bool,
+    mut refresh: impl FnMut(&CredentialSource) -> Option<Credentials>,
+    mut next: impl FnMut(&CredentialSource) -> Option<Credentials>,
+) -> Result<Credentials, PollError> {
+    while is_token_expired(creds.expires_at) {
+        if allow_model_calls {
+            if let Some(valid) = refresh(&creds.source).filter(|c| !is_token_expired(c.expires_at))
+            {
+                return Ok(valid);
+            }
         }
-
-        let source = creds.source.clone();
-        cli_refresh_token(&source);
-
-        match read_credentials_from_source(&source) {
-            Some(refreshed) if !is_token_expired(refreshed.expires_at) => return Ok(refreshed),
-            Some(_) => diagnose::log(format!(
-                "credentials from {source:?} still expired after refresh attempt"
-            )),
-            None => diagnose::log(format!(
-                "credentials from {source:?} unavailable after refresh attempt"
-            )),
-        }
-
-        match read_next_credentials_after(&source) {
-            Some(next) => creds = next,
-            None => return Err(PollError::TokenExpired),
-        }
+        creds = next(&creds.source).ok_or(PollError::TokenExpired)?;
     }
+    Ok(creds)
 }
 
 /// Invoke the Claude CLI with a minimal prompt to force its internal
@@ -711,34 +727,32 @@ fn wsl_credential_watch_signature(distro: &str) -> Option<String> {
     Some(format!("wsl:{distro}|{state}"))
 }
 
-fn fetch_usage_with_fallback(token: &str) -> Result<UsageData, PollError> {
-    // Try the dedicated usage endpoint first
-    match try_usage_endpoint(token)? {
-        Some(data) => {
-            // If reset timers are missing, fill them in from the Messages API
-            if data.session.resets_at.is_none() || data.weekly.resets_at.is_none() {
-                if let Ok(fallback) = fetch_usage_via_messages(token) {
-                    let mut merged = data;
-                    if merged.session.resets_at.is_none() {
-                        merged.session.resets_at = fallback.session.resets_at;
-                    }
-                    if merged.weekly.resets_at.is_none() {
-                        merged.weekly.resets_at = fallback.weekly.resets_at;
-                    }
-                    return Ok(merged);
-                }
+fn fetch_usage_with_fallback(
+    usage: Result<Option<UsageData>, PollError>,
+    allow_model_calls: bool,
+    messages: impl FnOnce() -> Result<UsageData, PollError>,
+) -> Result<UsageData, PollError> {
+    // A transport error or 429 must not cause a second, billable request.
+    let Some(mut data) = usage? else {
+        return if allow_model_calls {
+            messages()
+        } else {
+            Err(PollError::RequestFailed)
+        };
+    };
+    let missing_reset =
+        |section: &UsageSection| section.percentage.is_some() && section.resets_at.is_none();
+    if allow_model_calls && (missing_reset(&data.session) || missing_reset(&data.weekly)) {
+        if let Ok(fallback) = messages() {
+            if missing_reset(&data.session) {
+                data.session.resets_at = fallback.session.resets_at;
             }
-            return Ok(data);
+            if missing_reset(&data.weekly) {
+                data.weekly.resets_at = fallback.weekly.resets_at;
+            }
         }
-        None => {}
     }
-
-    // Fall back to Messages API with rate limit headers
-    let result = fetch_usage_via_messages(token);
-    if result.is_err() {
-        diagnose::log("usage endpoint and Messages API fallback both failed");
-    }
-    result
+    Ok(data)
 }
 
 fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
@@ -757,7 +771,8 @@ fn try_usage_endpoint(token: &str) -> Result<Option<UsageData>, PollError> {
             ));
             return Err(PollError::AuthRequired);
         }
-        Err(_) => return Ok(None),
+        Err(ureq::Error::Status(404 | 405, _)) => return Ok(None),
+        Err(error) => return Err(classify_ureq_error(&error)),
     };
 
     let response: UsageResponse = match resp.into_json() {
@@ -802,14 +817,12 @@ fn fetch_usage_via_messages(token: &str) -> Result<UsageData, PollError> {
                 ));
                 return Err(PollError::AuthRequired);
             }
+            Err(ureq::Error::Status(429, _)) => return Err(PollError::RateLimited),
             Err(ureq::Error::Status(code, resp)) => {
                 last_error = classify_http_status(code);
                 resp
             }
-            Err(error) => {
-                last_error = classify_ureq_error(&error);
-                continue;
-            }
+            Err(error) => return Err(classify_ureq_error(&error)),
         };
 
         let h5 = response.header("anthropic-ratelimit-unified-5h-utilization");
@@ -1727,6 +1740,57 @@ pub fn app_is_past_reset(data: &AppUsageData) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_calls_require_explicit_opt_in_and_a_matching_failure() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let model = || {
+            calls.set(calls.get() + 1);
+            Ok(usage_with_session_percent(1.))
+        };
+        let expired = || Credentials {
+            access_token: String::new(),
+            expires_at: Some(0),
+            source: CredentialSource::Windows(PathBuf::new()),
+        };
+        let cli = |_: &CredentialSource| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(
+            retry_codex_auth(Err(PollError::AuthRequired), false, model).unwrap_err(),
+            PollError::AuthRequired
+        );
+        assert!(refresh_or_fallback(expired(), false, cli, |_| None).is_err());
+        assert!(fetch_usage_with_fallback(Ok(None), false, model).is_err());
+        assert!(
+            fetch_usage_with_fallback(Ok(Some(usage_with_session_percent(5.))), false, model)
+                .is_ok()
+        );
+        for error in [
+            PollError::RateLimited,
+            PollError::NetworkUnavailable,
+            PollError::ServerError,
+        ] {
+            assert_eq!(
+                retry_codex_auth(Err(error), true, model).unwrap_err(),
+                error
+            );
+            assert_eq!(
+                fetch_usage_with_fallback(Err(error), true, model).unwrap_err(),
+                error
+            );
+        }
+        let mut valid = usage_with_session_percent(5.);
+        valid.session.resets_at = Some(UNIX_EPOCH);
+        assert!(fetch_usage_with_fallback(Ok(Some(valid)), true, model).is_ok());
+        assert_eq!(calls.get(), 0);
+        assert!(retry_codex_auth(Err(PollError::AuthRequired), true, model).is_ok());
+        assert!(refresh_or_fallback(expired(), true, cli, |_| None).is_err());
+        assert!(fetch_usage_with_fallback(Ok(None), true, model).is_ok());
+        assert_eq!(calls.get(), 3);
+    }
 
     #[test]
     fn claude_credentials_path_honors_custom_config_directory() {
