@@ -83,7 +83,8 @@ impl Series {
     fn restore(&mut self, window: Window, now: i64) {
         let mut rows = std::mem::take(&mut self.samples);
         rows.sort_by_key(|sample| sample.timestamp);
-        for sample in rows {
+        for mut sample in rows {
+            sample.reset = self.accepted_deadline(sample.reset);
             if sample.timestamp >= 0
                 && sample.timestamp <= now
                 && (0.0..=100.0).contains(&sample.used)
@@ -97,6 +98,15 @@ impl Series {
         if self.samples.is_empty() {
             *self = Self::default();
         }
+    }
+
+    // Anchor both early and late jitter to the first accepted deadline.
+    // A wobbling API timestamp must not hide and then reopen the same quota.
+    fn accepted_deadline(&self, reset: i64) -> i64 {
+        self.samples
+            .last()
+            .filter(|s| s.reset.abs_diff(reset) <= RESET_JITTER)
+            .map_or(reset, |s| s.reset)
     }
 
     fn observe(
@@ -141,8 +151,11 @@ impl Series {
                 return (previous, false);
             }
         }
+        let reset = self.accepted_deadline(reset);
         if reset <= timestamp {
-            return pending(Basis::Expired);
+            let (mut expired, _) = pending(Basis::Expired);
+            expired.section.resets_at = time(reset);
+            return (expired, false);
         }
         if reset - timestamp > window.period() + RESET_JITTER as i64 {
             return pending(Basis::UnknownReset);
@@ -187,16 +200,14 @@ impl Series {
             {
                 return;
             }
-            let boundary = sample.timestamp >= last.reset
-                || sample.reset.abs_diff(last.reset) > RESET_JITTER
+            sample.reset = self.accepted_deadline(sample.reset);
+            if sample.reset != last.reset
                 || self
                     .samples
                     .iter()
-                    .any(|s| s.used - sample.used >= RESET_DROP);
-            if boundary {
+                    .any(|s| s.used - sample.used >= RESET_DROP)
+            {
                 *self = Self::default();
-            } else {
-                sample.reset = last.reset;
             }
         }
 

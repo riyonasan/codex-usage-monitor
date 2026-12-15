@@ -25,11 +25,25 @@ impl UsageSection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollError {
+    AuthRequired,
+    NoCredentials,
+    TokenExpired,
+    NetworkUnavailable,
+    RateLimited,
+    ServerError,
+    RequestFailed,
+    NoWindows,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct UsageData {
     pub session: UsageSection,
     pub weekly: UsageSection,
     pub observed_at: SystemTime,
+    // Usable quota headers and a retryable request error can coexist.
+    pub retry_error: Option<PollError>,
 }
 
 impl Default for UsageData {
@@ -38,6 +52,7 @@ impl Default for UsageData {
             session: UsageSection::default(),
             weekly: UsageSection::default(),
             observed_at: SystemTime::now(),
+            retry_error: None,
         }
     }
 }

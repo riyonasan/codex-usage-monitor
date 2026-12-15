@@ -31,6 +31,7 @@ fn sample(at: Clock, reset: SystemTime) -> UsageData {
     UsageData {
         session: UsageSection::new(Some(30.0), Some(reset)),
         weekly: UsageSection::default(),
+        retry_error: None,
         observed_at: at.wall,
     }
 }
@@ -271,15 +272,15 @@ fn partial_failures_and_all_provider_errors_keep_independent_retry_schedules() {
 fn suspended_clock_and_deadline_jitter_cannot_create_unbounded_fast_retries() {
     let mut w = Reset::default();
     let at = clock();
-    w.observe(Some(at.wall));
+    w.observe(Some(at.wall), at.wall);
     w.attempts = MAX_FAST;
     for offset in [1, 120, 0, 119] {
-        w.observe(Some(at.after(offset).wall));
+        w.observe(Some(at.after(offset).wall), at.wall);
         assert!(w.wait(at.after(86400), Duration::MAX).is_none());
     }
-    w.observe(Some(at.after(121).wall));
+    w.observe(Some(at.after(121).wall), at.wall);
     assert_eq!(w.wait(at.after(86400), Duration::MAX), Some(Duration::ZERO));
-    w.observe(Some(at.wall));
+    w.observe(Some(at.wall), at.wall);
     assert!(w.wait(at.after(86400), Duration::MAX).is_none());
 }
 
@@ -326,4 +327,185 @@ fn settings_only_fetch_new_or_due_services_and_never_override_backoff() {
         c.next_delay(both, now.after(22)),
         Some(Duration::from_secs(28))
     );
+}
+
+#[test]
+fn invalid_deadlines_cannot_block_valid_resets_or_reopen_expired_windows() {
+    use crate::pace::{Basis, Level};
+    let (mut c, mut data, start) = (Controller::default(), AppUsageData::default(), clock());
+    let cfg = config();
+    let mut observe = |at: Clock, reset, trigger, used| {
+        let job = c.begin(cfg, trigger, at).unwrap();
+        let mut result = sample(at, reset);
+        result.session.percentage = Some(used);
+        let changes = complete(&mut c, job, at, &mut data, Ok(result));
+        let observed = changes.snapshot.unwrap().session;
+        let window = &c.services[Provider::Codex as usize].windows[0];
+        assert_eq!(data.codex.unwrap().session, observed.section);
+        assert_eq!(changes.fresh.codex.unwrap().session, observed.section);
+        (
+            observed,
+            window.key,
+            window.attempts,
+            c.next_delay(cfg, at).unwrap(),
+            changes.history_bytes,
+        )
+    };
+    let absurd = start.after(30 * 86400).wall;
+    let (invalid, key, _, delay, bytes) = observe(start, absurd, Trigger::Startup, 90.);
+    assert_eq!(invalid.basis, Basis::UnknownReset);
+    assert_eq!(invalid.section.remaining(), Some(10.));
+    assert_eq!(
+        (invalid.section.resets_at, key, delay),
+        (None, None, cfg.interval)
+    );
+    assert!(bytes.is_none());
+
+    let reset = start.after(2701);
+    let (valid, key, _, delay, _) = observe(start.after(1), reset.wall, Trigger::Manual, 90.);
+    assert_eq!(valid.level, Level::Warning);
+    assert_eq!((key, delay), (Some(reset.wall), cfg.interval));
+    for (i, offset) in [0, 80, 120, 0, 119, 80].into_iter().enumerate() {
+        let at = reset.after((i as u64 + 1) * 5);
+        let (expired, key, attempts, delay, bytes) =
+            observe(at, reset.after(offset).wall, Trigger::Timer, 90.);
+        assert_eq!(
+            (expired.level, expired.basis),
+            (Level::Pending, Basis::Expired)
+        );
+        assert_eq!(expired.section.resets_at, Some(reset.wall));
+        // The first tick after the long sleep is already a regular poll.
+        assert_eq!((key, attempts), (Some(reset.wall), i as u8));
+        assert_eq!(delay, FAST);
+        assert!(bytes.is_none());
+    }
+    let (_, key, count, delay, _) = observe(reset.after(35), reset.wall, Trigger::Timer, 90.);
+    assert_eq!(
+        (key, count, delay),
+        (Some(reset.wall), MAX_FAST, cfg.interval)
+    );
+    let (_, key, count, _, _) = observe(reset.after(36), absurd, Trigger::Manual, 90.);
+    assert_eq!((key, count), (Some(reset.wall), MAX_FAST));
+    let next = reset.after(3600).wall;
+    let (fresh, key, count, _, bytes) = observe(reset.after(37), next, Trigger::Manual, 1.);
+    assert_eq!((fresh.level, key, count), (Level::Normal, Some(next), 0));
+    assert!(bytes.is_some());
+}
+
+#[test]
+fn partial_claude_quota_and_backoff_coexist_until_the_next_clean_reading() {
+    let (mut c, mut data, mut at) = (Controller::default(), AppUsageData::default(), clock());
+    let cfg = Config {
+        enabled: [true, false, false],
+        allow_model_calls: true,
+        ..config()
+    };
+    for (error, seconds) in [
+        (Some(PollError::RateLimited), 30),
+        (Some(PollError::RateLimited), 60),
+        (None, 5),
+    ] {
+        let batch = c.begin(cfg, Trigger::Timer, at).unwrap();
+        let done = batch.execute_with(
+            |provider, allowed| {
+                assert_eq!(provider, Provider::Claude);
+                assert!(allowed);
+                let mut result = sample(at, at.wall);
+                result.session.percentage = Some(100.);
+                result.retry_error = error;
+                Ok(result)
+            },
+            |_| vec![],
+        );
+        let changes = c.accept(done, cfg, &mut data, at);
+        c.finish();
+        assert_eq!(c.error(Provider::Claude), error);
+        assert_eq!(
+            changes.fresh.claude_code.unwrap().session.remaining(),
+            Some(0.)
+        );
+        assert_eq!(data.claude_code.unwrap().session.remaining(), Some(0.));
+        assert_eq!(c.next_delay(cfg, at), Some(Duration::from_secs(seconds)));
+        if error.is_some() {
+            assert!(c.begin(cfg, Trigger::Manual, at.after(5)).is_none());
+        }
+        at = at.after(seconds);
+    }
+}
+
+#[test]
+fn a_later_but_still_expired_deadline_cannot_refill_fast_attempts() {
+    let (mut c, mut data, start) = (Controller::default(), AppUsageData::default(), clock());
+    let cfg = config();
+    let first = c.begin(cfg, Trigger::Startup, start).unwrap();
+    complete(
+        &mut c,
+        first,
+        start,
+        &mut data,
+        Ok(sample(start, start.wall)),
+    );
+    for i in 1..=6 {
+        let at = start.after(i * 5);
+        let fast = c.begin(cfg, Trigger::Timer, at).unwrap();
+        complete(&mut c, fast, at, &mut data, Ok(sample(at, start.wall)));
+    }
+    for (at, expired) in [(930, 180), (1830, 1830), (2730, 2600)] {
+        let at = start.after(at);
+        let regular = c.begin(cfg, Trigger::Timer, at).unwrap();
+        let result = complete(
+            &mut c,
+            regular,
+            at,
+            &mut data,
+            Ok(sample(at, start.after(expired).wall)),
+        );
+        assert_eq!(
+            result.snapshot.unwrap().session.basis,
+            crate::pace::Basis::Expired
+        );
+        let reset = &c.services[Provider::Codex as usize].windows[0];
+        assert_eq!((reset.key, reset.attempts), (Some(start.wall), MAX_FAST));
+        assert_eq!(c.next_delay(cfg, at), Some(cfg.interval));
+    }
+    let at = start.after(3630);
+    let next = c.begin(cfg, Trigger::Timer, at).unwrap();
+    complete(
+        &mut c,
+        next,
+        at,
+        &mut data,
+        Ok(sample(at, at.after(60).wall)),
+    );
+    assert_eq!(c.next_delay(cfg, at), Some(Duration::from_secs(65)));
+}
+
+#[test]
+fn earlier_deadline_jitter_does_not_flicker_or_trigger_before_the_accepted_reset() {
+    let (mut c, mut data, start) = (Controller::default(), AppUsageData::default(), clock());
+    let cfg = config();
+    for (offset, deadline) in [(0, 600), (590, 580), (595, 600)] {
+        let at = start.after(offset);
+        let job = c.begin(cfg, Trigger::Manual, at).unwrap();
+        let result = complete(
+            &mut c,
+            job,
+            at,
+            &mut data,
+            Ok(sample(at, start.after(deadline).wall)),
+        );
+        let section = result
+            .snapshot
+            .unwrap()
+            .at(at.wall, 900_000)
+            .session
+            .section;
+        assert_eq!(section.remaining(), Some(70.));
+        assert_eq!(section.resets_at, Some(start.after(600).wall));
+        assert_eq!(data.codex.unwrap().session, section);
+        assert_eq!(
+            c.next_delay(cfg, at),
+            Some(Duration::from_secs(605 - offset))
+        );
+    }
 }

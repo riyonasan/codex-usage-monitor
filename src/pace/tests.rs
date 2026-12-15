@@ -25,6 +25,7 @@ fn usage(offset: i64, used: f64, reset: i64) -> UsageData {
         observed_at: time(NOW + offset).unwrap(),
         session: section(used, reset),
         weekly: UsageSection::default(),
+        retry_error: None,
     }
 }
 
@@ -583,4 +584,26 @@ fn blue_needs_fast_pace_margin_and_retains_exactly_fifteen_points() {
     assert_eq!((over.level, over.basis), (Normal, Basis::Variable));
     let boundary = assess(Window::Weekly, &days(&[0., 0., 10.], 45., 3 * DAY), false);
     assert_eq!(boundary.level, Surplus);
+}
+
+#[test]
+fn reset_jitter_after_expiry_cannot_erase_the_last_accepted_observation() {
+    let mut h = History::default();
+    let (initial, bytes) = h.observe(&mut usage(-2700, 90., 0));
+    assert_eq!(initial.session.level, Warning);
+    let at = time(NOW + 10).unwrap();
+    let mut h = History::decode(&bytes.unwrap(), at).unwrap();
+    let (late, bytes) = h.observe(&mut usage(10, 90., 80));
+    assert!(bytes.is_none());
+    assert_eq!(late.session.basis, Basis::Expired);
+    assert_eq!(late.at(at, POLL).session.section.remaining(), None);
+    assert_eq!(
+        h.observe(&mut usage(-2700, 90., 0)).0.session.level,
+        Warning
+    );
+    let (next, _) = h.observe(&mut usage(20, 0., 5 * HOUR));
+    assert_eq!(
+        (next.session.level, next.session.basis),
+        (Normal, Basis::Provisional)
+    );
 }

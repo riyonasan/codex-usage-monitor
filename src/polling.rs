@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::models::{AppUsageData, UsageData};
-use crate::pace::RESET_JITTER;
+use crate::pace::{History, Snapshot, RESET_JITTER};
 use crate::poller::{self, CredentialWatchMode, CredentialWatchSnapshot, PollError, Provider};
 
 #[cfg(test)]
@@ -52,7 +52,7 @@ struct Reset {
 }
 
 impl Reset {
-    fn observe(&mut self, reset: Option<SystemTime>) {
+    fn observe(&mut self, reset: Option<SystemTime>, observed_at: SystemTime) {
         self.visible = reset;
         let Some(deadline) = reset else { return };
         if let Some(previous) = self.key {
@@ -61,11 +61,13 @@ impl Reset {
                 .or_else(|_| previous.duration_since(deadline))
                 .is_ok_and(|d| d <= Duration::from_secs(RESET_JITTER))
             {
+                self.visible = Some(previous);
                 return;
             }
-            if deadline < previous {
-                // A late response must not resurrect a spent retry budget.
-                self.visible = None;
+            if deadline < previous || deadline <= observed_at {
+                // A different but already expired deadline is not evidence of
+                // a new cycle. At most use the previous cycle's remaining tries.
+                self.visible = (previous <= observed_at).then_some(previous);
                 return;
             }
         }
@@ -135,11 +137,15 @@ impl Service {
         self.last = Some(now.monotonic);
         match result {
             Reply::Data(usage) => {
-                self.error = None;
+                self.error = usage.retry_error;
                 self.watch = None;
-                self.failures = 0;
-                self.windows[0].observe(usage.session.resets_at);
-                self.windows[1].observe(usage.weekly.resets_at);
+                self.failures = if self.error.is_some() {
+                    self.failures.saturating_add(1)
+                } else {
+                    0
+                };
+                self.windows[0].observe(usage.session.resets_at, usage.observed_at);
+                self.windows[1].observe(usage.weekly.resets_at, usage.observed_at);
                 (Some(usage), false)
             }
             Reply::Failed(error, watch) => {
@@ -152,7 +158,7 @@ impl Service {
                     self.failures.saturating_add(1)
                 };
                 for window in &mut self.windows {
-                    window.observe(None);
+                    window.observe(None, now.wall);
                 }
                 (None, notify)
             }
@@ -163,6 +169,7 @@ impl Service {
 
 #[derive(Default)]
 pub struct Controller {
+    history: History,
     services: [Service; 3],
     generation: u64,
     running: bool,
@@ -197,6 +204,8 @@ pub struct Completed {
 #[derive(Default)]
 pub struct Changes {
     pub fresh: AppUsageData,
+    pub snapshot: Option<Snapshot>,
+    pub history_bytes: Option<Vec<u8>>,
     pub notify: Vec<Provider>,
     pub changed: bool,
 }
@@ -212,6 +221,13 @@ impl AppUsageData {
 }
 
 impl Controller {
+    pub fn with_history(history: History) -> Self {
+        Self {
+            history,
+            ..Self::default()
+        }
+    }
+
     pub fn current(&self, generation: u64) -> bool {
         self.generation == generation
     }
@@ -309,7 +325,14 @@ impl Controller {
         if completed.generation != self.generation || completed.config != config {
             return changes;
         }
-        for (provider, reply) in completed.results {
+        for (provider, mut reply) in completed.results {
+            // Normalize Codex deadlines once, after generation validation and
+            // before they can reach the retry budget, notifications or UI.
+            if let (Provider::Codex, Reply::Data(usage)) = (provider, &mut reply) {
+                let (snapshot, bytes) = self.history.observe(usage);
+                changes.snapshot = Some(snapshot);
+                changes.history_bytes = bytes;
+            }
             let service = &mut self.services[provider as usize];
             if matches!(reply, Reply::Unchanged) {
                 service.last = Some(now.monotonic);
@@ -318,7 +341,7 @@ impl Controller {
             let (usage, notify) = service.accept(reply, now, completed.manual);
             if let Some(error) = service.error {
                 crate::diagnose::log(format!(
-                    "{provider:?} usage poll failed: {} next_check_ms={}",
+                    "{provider:?} usage poll error: {} next_check_ms={}",
                     error.category(),
                     service.wait(now, config.interval).as_millis()
                 ));

@@ -27,19 +27,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MODEL_FALLBACK_CHAIN: &[&str] = &["claude-3-haiku-20240307", "claude-haiku-4-5-20251001"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PollError {
-    AuthRequired,
-    NoCredentials,
-    TokenExpired,
-    NetworkUnavailable,
-    RateLimited,
-    ServerError,
-    RequestFailed,
-    NoWindows,
-}
-
-pub use crate::models::UsageWindowKind;
+pub use crate::models::{PollError, UsageWindowKind};
 
 impl PollError {
     pub fn category(self) -> &'static str {
@@ -717,13 +705,31 @@ fn fetch_usage_with_fallback(
     let missing_reset =
         |section: &UsageSection| section.percentage.is_some() && section.resets_at.is_none();
     if allow_model_calls && (missing_reset(&data.session) || missing_reset(&data.weekly)) {
-        if let Ok(fallback) = messages() {
-            if missing_reset(&data.session) {
-                data.session.resets_at = fallback.session.resets_at;
+        match messages() {
+            Ok(fallback) => {
+                data.retry_error = fallback.retry_error;
+                for (primary, extra) in [
+                    (&mut data.session, fallback.session),
+                    (&mut data.weekly, fallback.weekly),
+                ] {
+                    if missing_reset(primary) {
+                        primary.resets_at = extra.resets_at;
+                        if fallback.retry_error == Some(PollError::RateLimited)
+                            && extra.remaining() == Some(0.0)
+                        {
+                            primary.percentage = extra.percentage;
+                        }
+                    }
+                }
             }
-            if missing_reset(&data.weekly) {
-                data.weekly.resets_at = fallback.weekly.resets_at;
+            Err(
+                e @ (PollError::RateLimited
+                | PollError::NetworkUnavailable
+                | PollError::ServerError),
+            ) => {
+                data.retry_error = Some(e);
             }
+            Err(_) => {} // A failed supplement cannot invalidate the primary reading.
         }
     }
     Ok(data)
@@ -797,7 +803,8 @@ fn fetch_usage_via_messages(
                 ));
                 return Err(PollError::AuthRequired);
             }
-            Err(ureq::Error::Status(429, _)) => return Err(PollError::RateLimited),
+            Err(ureq::Error::Status(429, resp)) => return rate_limited_usage(&resp),
+            Err(ureq::Error::Status(500..=599, _)) => return Err(PollError::ServerError),
             Err(ureq::Error::Status(code, resp)) => {
                 last_error = classify_http_status(code);
                 resp
@@ -819,23 +826,30 @@ fn fetch_usage_via_messages(
     Err(last_error)
 }
 
+// A rejected request can carry the only reliable indication of an
+// exhausted window. Keep it without trying another model or skipping backoff.
+fn rate_limited_usage(response: &ureq::Response) -> Result<UsageData, PollError> {
+    let mut data = parse_rate_limit_headers(response)
+        .available()
+        .ok_or(PollError::RateLimited)?;
+    data.retry_error = Some(PollError::RateLimited);
+    Ok(data)
+}
+
 fn parse_rate_limit_headers(response: &ureq::Response) -> UsageData {
     let mut session = get_header_f64(response, "anthropic-ratelimit-unified-5h-utilization");
     let mut weekly = get_header_f64(response, "anthropic-ratelimit-unified-7d-utilization");
     let mut session_reset = get_header_i64(response, "anthropic-ratelimit-unified-5h-reset");
     let mut weekly_reset = get_header_i64(response, "anthropic-ratelimit-unified-7d-reset");
 
-    if response.header("anthropic-ratelimit-unified-status") == Some("rejected")
-        && session.unwrap_or_default() == 0.0
-        && weekly.unwrap_or_default() == 0.0
-    {
+    if response.header("anthropic-ratelimit-unified-status") == Some("rejected") {
         let overall = get_header_i64(response, "anthropic-ratelimit-unified-reset");
         match response.header("anthropic-ratelimit-unified-representative-claim") {
-            Some("five_hour") => {
+            Some("five_hour") if session.unwrap_or_default() == 0.0 => {
                 session = Some(1.0);
                 session_reset = session_reset.or(overall);
             }
-            Some("seven_day") => {
+            Some("seven_day") if weekly.unwrap_or_default() == 0.0 => {
                 weekly = Some(1.0);
                 weekly_reset = weekly_reset.or(overall);
             }
@@ -1776,6 +1790,50 @@ mod tests {
         assert!(refresh_or_fallback(expired(), true, cli, |_| None).is_err());
         assert!(fetch_usage_with_fallback(Ok(None), true, model).is_ok());
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn messages_429_keeps_exhaustion_headers_and_backs_off_even_for_supplements() {
+        let response: ureq::Response = concat!(
+            "HTTP/1.1 429 Too Many Requests\r\n",
+            "anthropic-ratelimit-unified-status: rejected\r\n",
+            "anthropic-ratelimit-unified-representative-claim: five_hour\r\n",
+            "anthropic-ratelimit-unified-reset: 2000000300\r\n",
+            "anthropic-ratelimit-unified-7d-utilization: 0.25\r\n\r\n",
+        )
+        .parse()
+        .unwrap();
+        let messages = || rate_limited_usage(&response);
+        let exhausted = fetch_usage_with_fallback(Ok(None), true, messages).unwrap();
+        assert_eq!(exhausted.session.remaining(), Some(0.));
+        assert_eq!(
+            exhausted.session.resets_at,
+            unix_to_system_time(Some(2_000_000_300))
+        );
+        assert_eq!(exhausted.weekly.remaining(), Some(75.));
+        assert_eq!(exhausted.retry_error, Some(PollError::RateLimited));
+
+        let mut partial = usage_with_session_percent(95.);
+        partial.weekly = UsageSection::new(Some(42.), Some(UNIX_EPOCH));
+        let supplement = fetch_usage_with_fallback(Ok(Some(partial)), true, messages).unwrap();
+        assert_eq!(supplement.session, exhausted.session);
+        assert_eq!(supplement.weekly, partial.weekly);
+        assert_eq!(supplement.retry_error, Some(PollError::RateLimited));
+
+        let empty = ureq::Response::new(429, "Too Many Requests", "").unwrap();
+        assert_eq!(
+            rate_limited_usage(&empty).unwrap_err(),
+            PollError::RateLimited
+        );
+        for error in [
+            PollError::RateLimited,
+            PollError::ServerError,
+            PollError::NetworkUnavailable,
+        ] {
+            let data = fetch_usage_with_fallback(Ok(Some(partial)), true, || Err(error)).unwrap();
+            assert_eq!(data.session, partial.session);
+            assert_eq!(data.retry_error, Some(error));
+        }
     }
 
     #[test]

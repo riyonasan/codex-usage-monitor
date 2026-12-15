@@ -117,7 +117,7 @@ fn add(hwnd: HWND, tooltip: &str) {
     }
 }
 
-fn update(hwnd: HWND, tooltip: &str) {
+pub fn update(hwnd: HWND, tooltip: &str) {
     let hicon = create_icon();
     unsafe {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();

@@ -86,7 +86,6 @@ struct AppState {
     notified_quota_windows: BTreeSet<String>,
 
     data: Option<AppUsageData>,
-    pace_history: pace::History,
     pace_snapshot: pace::Snapshot,
 
     poll_interval_ms: u32,
@@ -1919,11 +1918,10 @@ pub fn run() {
                 alert_threshold_percent: settings.alert_threshold_percent,
                 notified_quota_windows: settings.notified_quota_windows.into_iter().collect(),
                 data: None,
-                pace_history: pace::History::load(),
                 pace_snapshot: pace::Snapshot::default(),
                 poll_interval_ms: settings.poll_interval_ms,
                 allow_model_calls: settings.allow_model_calls,
-                polling: polling::Controller::default(),
+                polling: polling::Controller::with_history(pace::History::load()),
                 update_status: UpdateStatus::Idle,
                 last_update_check_unix: settings.last_update_check_unix,
                 taskbar_index: settings.taskbar_index,
@@ -2670,14 +2668,12 @@ fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
         };
         let config = s.poll_config();
         let mut data = s.data.unwrap_or_default();
-        let mut changes = s.polling.accept(completed, config, &mut data, Clock::now());
+        let changes = s.polling.accept(completed, config, &mut data, Clock::now());
         if !changes.changed {
             return false;
         }
-        let mut bytes = None;
-        if let Some(codex) = changes.fresh.codex.as_mut() {
-            (s.pace_snapshot, bytes) = s.pace_history.observe(codex);
-            data.codex = Some(*codex);
+        if let Some(snapshot) = changes.snapshot {
+            s.pace_snapshot = snapshot;
         }
         s.session_percent = data.claude_code.and_then(|u| u.session.percentage);
         s.weekly_percent = data.claude_code.and_then(|u| u.weekly.percentage);
@@ -2708,7 +2704,7 @@ fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
                 ),
             })
             .collect::<Vec<_>>();
-        (bytes, alerts, auth_notifications)
+        (changes.history_bytes, alerts, auth_notifications)
     };
     if let Some(bytes) = bytes {
         pace::History::save(&bytes);
@@ -2786,7 +2782,18 @@ fn update_display() {
         None => return,
     };
 
+    // On a countdown tick or wake, update the shell only when an actual
+    // balance appears/disappears. Do not rebuild tray icons every second.
+    let missing = |s: &AppState| (s.codex_session_text == "--", s.codex_weekly_text == "--");
+    let before = missing(s);
     refresh_usage_texts(s);
+    if s.show_codex && missing(s) != before {
+        let hwnd = s.hwnd.to_hwnd();
+        drop(state);
+        if let Some(icon) = tray_icon_data_from_state() {
+            tray_icon::update(hwnd, &icon.tooltip);
+        }
+    }
 }
 
 fn suppress_tray_reposition_for(duration: Duration) {
