@@ -397,3 +397,34 @@ fn frozen_turn_wins_over_following_thread_snapshot_but_expires() {
     assert_eq!(rows[1].conditions.persistent, Some(false));
     assert_eq!(rows[1].conditions.model.value.as_deref(), Some("gpt-5.1"));
 }
+
+#[test]
+fn large_compaction_history_is_skipped_without_retaining_the_payload() {
+    let mut input = Cursor::new(format!(
+        "{{\"timestamp\":\"2026-01-01T00:00:00Z\",\"type\":\"compacted\",\"payload\":\"{}\"}}\n",
+        "x".repeat(5 * 1024 * 1024)
+    ));
+    let mut reader = stream(&mut input, false).unwrap();
+    let mut buf = Vec::new();
+    let row = read_row(&mut reader, &mut buf).unwrap().unwrap();
+    let mut cp = Checkpoint::default();
+    cp.accept(&Keys::new([0; 32]), row, &mut |_| {
+        panic!("unexpected event")
+    });
+    assert!(buf.len() <= 64 * 1024);
+    assert!(cp.offset > 5 * 1024 * 1024);
+    assert_eq!(cp.errors, 0);
+}
+
+#[test]
+fn canonical_fast_path_handles_the_optional_rollout_ordinal() {
+    for kind in ["compacted", "response_item"] {
+        for ordinal in ["", r#","ordinal":12345"#] {
+            let prefix = format!(
+                r#"{{"timestamp":"2026-01-01T00:00:00.000Z"{ordinal},"type":"{kind}","payload":"#
+            );
+            assert!(irrelevant(prefix.as_bytes()));
+        }
+    }
+    assert!(!irrelevant(br#"{"timestamp":"2026-01-01T00:00:00Z","ordinal":1,"type":"token_usage_record","payload":{"type":"compacted","#));
+}

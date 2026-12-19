@@ -43,6 +43,10 @@ pub enum PollError {
 pub struct CodexAccount([u8; 32]);
 
 impl CodexAccount {
+    pub fn statistics_input(self) -> [u8; 32] {
+        self.0
+    }
+
     pub fn from_id(id: Option<&str>) -> Option<Self> {
         use sha2::{Digest, Sha256};
         let id = id?.trim();
@@ -59,6 +63,8 @@ impl CodexAccount {
 #[derive(Clone, Copy, Debug)]
 pub struct UsageData {
     pub codex_account: Option<CodexAccount>,
+    pub codex_window_seconds: [Option<u64>; 2],
+    pub codex_plan: Option<&'static str>,
     pub session: UsageSection,
     pub weekly: UsageSection,
     pub observed_at: SystemTime,
@@ -70,6 +76,8 @@ impl Default for UsageData {
     fn default() -> Self {
         Self {
             codex_account: None,
+            codex_plan: None,
+            codex_window_seconds: [None; 2],
             session: UsageSection::default(),
             weekly: UsageSection::default(),
             observed_at: SystemTime::now(),

@@ -79,6 +79,8 @@ struct CodexTokenData {
 
 #[derive(Deserialize)]
 struct CodexUsageResponse {
+    #[serde(default)]
+    plan_type: serde_json::Value,
     rate_limit: Option<CodexRateLimitDetails>,
 }
 
@@ -904,6 +906,10 @@ fn codex_usage_from_response(
     let details = response.rate_limit?;
     let mut data = UsageData {
         codex_account: CodexAccount::from_id(account_id),
+        codex_plan: response
+            .plan_type
+            .as_str()
+            .and_then(usage_statistics::ingest::plan),
         ..UsageData::default()
     };
     let primary = details.primary_window.as_ref();
@@ -911,9 +917,11 @@ fn codex_usage_from_response(
     for window in [primary, secondary].into_iter().flatten() {
         match codex_window_kind(window) {
             Some(UsageWindowKind::Session) if data.session.percentage.is_none() => {
+                data.codex_window_seconds[0] = window.limit_window_seconds;
                 data.session = codex_section_from_window(window);
             }
             Some(UsageWindowKind::Weekly) if data.weekly.percentage.is_none() => {
+                data.codex_window_seconds[1] = window.limit_window_seconds;
                 data.weekly = codex_section_from_window(window);
             }
             _ => {}
@@ -1904,6 +1912,7 @@ mod tests {
     fn codex_weekly_only_window_is_not_misreported_as_session_usage() {
         let response: CodexUsageResponse = serde_json::from_str(
             r#"{
+                "plan_type":"plus",
                 "rate_limit": {
                     "primary_window": {
                         "used_percent": 21,
@@ -1922,9 +1931,28 @@ mod tests {
         assert_eq!(usage.session.percentage, None);
         assert!(usage.session.resets_at.is_none());
         assert_eq!(usage.weekly.percentage, Some(21.0));
+        assert_eq!(usage.codex_plan, Some("plus"));
+        assert_eq!(usage.codex_window_seconds, [None, Some(604800)]);
         assert!(usage.weekly.resets_at.is_some());
     }
 
+    #[test]
+    fn statistics_keep_actual_durations_independent_of_bar_slots() {
+        for (a, b) in [(Some(86400), Some(259200)), (None, None)] {
+            let data = codex_usage_from_response(
+                serde_json::from_value(serde_json::json!({
+                    "rate_limit":{"primary_window":{"limit_window_seconds":a,"used_percent":12},
+                        "secondary_window":{"limit_window_seconds":b,"used_percent":25}}
+                }))
+                .unwrap(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(data.codex_window_seconds, [a, b]);
+            assert_eq!(data.session.percentage, Some(12.));
+            assert_eq!(data.weekly.percentage, Some(25.));
+        }
+    }
     #[test]
     fn invalid_windows_never_create_a_full_quota_or_mask_a_valid_zero() {
         let decode =

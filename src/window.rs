@@ -26,6 +26,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod statistics;
+
 use crate::diagnose;
 use crate::localization::{self, LanguageId, Strings};
 use crate::models::{AppUsageData, CodexAccount, UsageWindowKind};
@@ -92,6 +94,7 @@ struct AppState {
     poll_interval_ms: u32,
     allow_model_calls: bool,
     polling: polling::Controller,
+    statistics: statistics::Statistics,
     update_status: UpdateStatus,
     last_update_check_unix: Option<u64>,
 
@@ -402,7 +405,24 @@ fn appdata_path(directory: &str) -> PathBuf {
 }
 
 fn settings_path() -> PathBuf {
-    appdata_path(SETTINGS_DIR)
+    renderer_settings_path(appdata_path(SETTINGS_DIR), gdiplus_text_enabled())
+}
+
+// The optional font comparison process can coexist with the normal widget.
+// Never let its stale copy of preferences restart the primary collector.
+fn renderer_settings_path(path: PathBuf, comparison: bool) -> PathBuf {
+    if comparison {
+        path.with_file_name("font-test.settings.json")
+    } else {
+        path
+    }
+}
+
+fn renderer_settings(mut settings: SettingsFile, comparison: bool) -> SettingsFile {
+    if comparison {
+        settings.statistics = statistics::Options::default();
+    }
+    normalize_settings(settings)
 }
 
 fn legacy_settings_path() -> PathBuf {
@@ -411,6 +431,8 @@ fn legacy_settings_path() -> PathBuf {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SettingsFile {
+    #[serde(default)]
+    statistics: statistics::Options,
     #[serde(default)]
     tray_offset: i32,
     #[serde(default, skip_serializing)]
@@ -450,6 +472,7 @@ struct SettingsFile {
 impl Default for SettingsFile {
     fn default() -> Self {
         Self {
+            statistics: statistics::Options::default(),
             tray_offset: 0,
             taskbar_index: 0,
             taskbar_monitor_id: None,
@@ -497,10 +520,15 @@ fn default_show_usage_window() -> bool {
 
 fn load_settings() -> SettingsFile {
     let current_path = settings_path();
-    let legacy_path = legacy_settings_path();
+    let comparison = gdiplus_text_enabled();
+    let legacy_path = if comparison {
+        appdata_path(SETTINGS_DIR)
+    } else {
+        legacy_settings_path()
+    };
     let (settings, migrated) = load_settings_from_paths(&current_path, &legacy_path)
         .unwrap_or_else(|| (SettingsFile::default(), false));
-    let settings = normalize_settings(settings);
+    let settings = renderer_settings(settings, comparison);
     if migrated {
         save_settings(&settings);
         diagnose::log(format!(
@@ -562,6 +590,9 @@ fn load_settings_from_paths(
 }
 
 fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
+    if !matches!(settings.statistics.days, 0 | 7 | 35 | 90) {
+        settings.statistics.days = 35;
+    }
     if !settings.show_claude_code && !settings.show_codex && !settings.show_antigravity {
         settings.show_codex = true;
     }
@@ -585,20 +616,36 @@ fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
     settings
 }
 
-fn save_settings(settings: &SettingsFile) {
-    let path = settings_path();
+fn write_settings(path: &std::path::Path, settings: &SettingsFile) -> std::io::Result<()> {
+    use std::{fs, io::Write};
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, json);
+    let json = serde_json::to_vec_pretty(settings)?;
+    let pending = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        usage_statistics::now()
+    ));
+    let mut file = fs::File::create_new(&pending)?;
+    let result = file.write_all(&json);
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&pending, path));
+    if result.is_err() {
+        let _ = fs::remove_file(pending);
     }
+    result
 }
 
-fn save_state_settings() {
+fn save_settings(settings: &SettingsFile) -> bool {
+    write_settings(&settings_path(), settings).is_ok()
+}
+
+fn save_state_settings() -> bool {
     let state = lock_state();
     if let Some(s) = state.as_ref() {
-        save_settings(&SettingsFile {
+        return save_settings(&SettingsFile {
+            statistics: s.statistics.options,
             tray_offset: s.tray_offset,
             taskbar_index: s.taskbar_index,
             taskbar_monitor_id: s.taskbar_monitor_id.clone(),
@@ -624,6 +671,7 @@ fn save_state_settings() {
             }),
         });
     }
+    false
 }
 
 fn format_precise_reset_time(resets_at: Option<SystemTime>) -> Option<String> {
@@ -2131,6 +2179,7 @@ pub fn run() {
                 poll_interval_ms: settings.poll_interval_ms,
                 allow_model_calls: settings.allow_model_calls,
                 polling: polling::Controller::with_history(pace::History::load()),
+                statistics: statistics::Statistics::new(settings.statistics),
                 update_status: UpdateStatus::Idle,
                 last_update_check_unix: settings.last_update_check_unix,
                 taskbar_index: settings.taskbar_index,
@@ -2143,6 +2192,12 @@ pub fn run() {
                 drag_start_offset: 0,
                 widget_visible: settings.widget_visible,
             });
+        }
+
+        if settings.statistics.enabled {
+            if let Some(s) = lock_state().as_mut() {
+                s.statistics.launch(hwnd, None);
+            }
         }
 
         // Try to embed in taskbar
@@ -2879,6 +2934,9 @@ fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
         let config = s.poll_config();
         let mut data = s.data.unwrap_or_default();
         let changes = s.polling.accept(completed, config, &mut data, Clock::now());
+        if let (Some(c), Some(raw)) = (&s.statistics.collector, changes.observation) {
+            c.submit(raw);
+        }
         if !changes.changed {
             return false;
         }
@@ -3227,6 +3285,10 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        statistics::MESSAGE => {
+            statistics::changed(hwnd);
+            LRESULT(0)
+        }
         WM_APP_RESTORE_TASKBAR_ORDER => {
             restore_taskbar_order();
             LRESULT(0)
@@ -3507,6 +3569,7 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 as u16;
             match id {
+                statistics::FIRST..=statistics::LAST => statistics::command(hwnd, id),
                 1 => request_poll(hwnd, Trigger::Manual),
                 IDM_PACE_DETAILS => {
                     let (title, message) = pace_details();
@@ -4007,6 +4070,8 @@ fn show_context_menu(hwnd: HWND) {
             usage_menu.0 as usize,
             PCWSTR::from_raw(usage_label.as_ptr()),
         );
+
+        statistics::append(menu, language);
 
         // Low-quota alert threshold submenu. Zero means opt-out.
         let alert_menu = CreatePopupMenu().unwrap();
@@ -4927,6 +4992,65 @@ mod tests {
   "show_antigravity": false
 }}"#
         )
+    }
+
+    #[test]
+    fn old_settings_do_not_enable_statistics_or_create_a_worker() {
+        let mut config = normalize_settings(serde_json::from_str("{}").unwrap());
+        assert!(!config.statistics.enabled);
+        let stats = statistics::Statistics::new(config.statistics);
+        assert!(stats.collector.is_none());
+        config.statistics.enabled = true;
+        config.statistics.days = 7;
+        let saved = serde_json::to_vec(&config).unwrap();
+        let reloaded: SettingsFile = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reloaded.statistics, config.statistics);
+        assert!(!reloaded.allow_model_calls);
+    }
+
+    #[test]
+    fn t12_font_comparison_never_inherits_collection_or_overwrites_normal_settings() {
+        let normal = PathBuf::from("settings.json");
+        assert_ne!(renderer_settings_path(normal.clone(), true), normal);
+        assert_eq!(renderer_settings_path(normal.clone(), false), normal);
+        let mut config = SettingsFile::default();
+        config.statistics.enabled = true;
+        assert!(!renderer_settings(config, true).statistics.enabled);
+    }
+
+    #[test]
+    fn t12_failed_settings_write_preserves_previous_file_and_reports_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "codex-usage-atomic-test-{}-{}",
+            std::process::id(),
+            usage_statistics::now()
+        ));
+        let path = base.join("settings.json");
+        let mut config = SettingsFile::default();
+        config.statistics.enabled = true;
+        write_settings(&path, &config).unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut locked = original.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&path, locked).unwrap();
+        config.statistics.enabled = false;
+        assert!(write_settings(&path, &config).is_err());
+        assert!(
+            serde_json::from_slice::<SettingsFile>(&std::fs::read(&path).unwrap())
+                .unwrap()
+                .statistics
+                .enabled
+        );
+        std::fs::set_permissions(&path, original).unwrap();
+        write_settings(&path, &config).unwrap();
+        assert!(
+            !serde_json::from_slice::<SettingsFile>(&std::fs::read(&path).unwrap())
+                .unwrap()
+                .statistics
+                .enabled
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(base).unwrap();
     }
 
     #[test]

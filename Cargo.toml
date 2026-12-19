@@ -21,6 +21,7 @@ members = ["statistics"]
 default-members = [".", "statistics"]
 
 [dependencies]
+usage-statistics = { path = "statistics" }
 ureq = { version = "2", default-features = false, features = ["native-tls", "json", "proxy-from-env"] }
 native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }

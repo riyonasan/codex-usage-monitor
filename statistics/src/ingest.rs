@@ -52,6 +52,7 @@ impl Keys {
 #[derive(Deserialize)]
 struct Envelope<'a> {
     timestamp: &'a str,
+    ordinal: Option<u64>,
     #[serde(rename = "type")]
     kind: &'a str,
     #[serde(borrow)]
@@ -83,6 +84,27 @@ pub struct Row<'a> {
     oversized: bool,
 }
 
+// In canonical rollouts the type precedes the payload. Avoid allocating
+// multi-megabyte images or replacement histories unrelated to usage.
+fn irrelevant(prefix: &[u8]) -> bool {
+    let Some(rest) = prefix.strip_prefix(b"{\"timestamp\":\"") else {
+        return false;
+    };
+    let Some(end) = rest.iter().position(|b| *b == b'"') else {
+        return false;
+    };
+    let mut tail = &rest[end + 1..];
+    if let Some(number) = tail.strip_prefix(b",\"ordinal\":") {
+        let digits = number.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
+        }
+        tail = &number[digits..];
+    }
+    tail.starts_with(b",\"type\":\"response_item\",")
+        || tail.starts_with(b",\"type\":\"compacted\",")
+}
+
 pub fn read_row<'a, R: BufRead + ?Sized>(
     input: &mut R,
     buf: &'a mut Vec<u8>,
@@ -90,6 +112,7 @@ pub fn read_row<'a, R: BufRead + ?Sized>(
     const MAX: usize = 4 * 1024 * 1024;
     buf.clear();
     let mut consumed = 0;
+    let mut skip = false;
     loop {
         let bytes = input.fill_buf()?;
         if bytes.is_empty() {
@@ -97,14 +120,17 @@ pub fn read_row<'a, R: BufRead + ?Sized>(
         }
         let eol = bytes.iter().position(|b| *b == b'\n');
         let n = eol.map_or(bytes.len(), |i| i + 1);
-        buf.extend_from_slice(&bytes[..n.min(MAX - buf.len())]);
+        if !skip {
+            buf.extend_from_slice(&bytes[..n.min(MAX - buf.len())]);
+            skip = irrelevant(buf);
+        }
         consumed += n as u64;
         input.consume(n);
         if eol.is_some() {
             return Ok(Some(Row {
                 bytes: buf,
                 consumed,
-                oversized: consumed > MAX as u64,
+                oversized: !skip && consumed > MAX as u64,
             }));
         }
     }
@@ -509,6 +535,7 @@ pub enum Continuity {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Response {
+    pub forwarded: bool,
     pub id: Id,
     pub thread: Id,
     pub turn: Option<Id>,
@@ -594,6 +621,8 @@ pub enum Event {
 pub struct Checkpoint {
     pub offset: u64,
     pub errors: u64,
+    #[serde(default)]
+    pub(crate) undated_error: bool,
     session: Option<Session>,
     turn: Option<Id>,
     settings: Conditions,
@@ -615,6 +644,7 @@ impl Checkpoint {
         let mut at = None;
         if let Err(issue) = self.decode(keys, row, &mut at, emit) {
             self.errors += 1;
+            self.undated_error |= at.is_none();
             self.previous_legacy = None;
             self.pending = None;
             emit(Event::Problem(
@@ -632,16 +662,10 @@ impl Checkpoint {
         at: &mut Option<Millis>,
         emit: &mut impl FnMut(Event),
     ) -> Result<(), Issue> {
+        if irrelevant(row.bytes) {
+            return Ok(());
+        }
         if row.oversized {
-            // Normal rollouts sometimes contain huge images or tool results.
-            if row.bytes.starts_with(b"{\"timestamp\":\"")
-                && row
-                    .bytes
-                    .get(36..80)
-                    .is_some_and(|s| s.windows(22).any(|w| w == b"\"type\":\"response_item\""))
-            {
-                return Ok(());
-            }
             return Err(Issue::Oversized);
         }
         let line: Envelope = serde_json::from_slice(row.bytes).map_err(|_| Issue::Malformed)?;
@@ -699,7 +723,7 @@ impl Checkpoint {
         if let Some(id) = keys.key("thread", &v["thread_id"]) {
             self.copied = id != thread;
         }
-        if self.copied || self.ordinal - 1 < s.own_start {
+        if self.copied || line.ordinal.unwrap_or(self.ordinal - 1) < s.own_start {
             // Forked/copied history does not belong to this thread. A parent's
             // usage record can also be encountered in the parent's own file.
             if kind == "token_usage_record" {
@@ -785,6 +809,7 @@ impl Checkpoint {
                     turn,
                     account,
                     tokens,
+                    forwarded: true,
                     cumulative: None,
                     continuity: Continuity::Unknown,
                     conditions,
@@ -846,6 +871,7 @@ impl Checkpoint {
                     turn: turn.or(self.turn),
                     account,
                     tokens,
+                    forwarded: false,
                     cumulative: total.and_then(|v| v.total),
                     continuity,
                     conditions,

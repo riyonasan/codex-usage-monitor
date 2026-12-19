@@ -27,3 +27,10 @@ AGENTS.md
 
 # Local WinGet manifest generation output
 /manifests/
+
+# Local statistics and rollout data
+*.sqlite3
+*.sqlite3-*
+stats.key
+*.jsonl
+*.jsonl.zst

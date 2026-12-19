@@ -33,6 +33,8 @@ fn sample(at: Clock, reset: SystemTime) -> UsageData {
         weekly: UsageSection::default(),
         retry_error: None,
         codex_account: None,
+        codex_plan: None,
+        codex_window_seconds: [None; 2],
         observed_at: at.wall,
     }
 }
@@ -82,6 +84,7 @@ fn single_flight_coalesces_manual_refresh_and_rejects_obsolete_settings_even_aft
         Ok(sample(now, now.after(100).wall)),
     );
     assert!(!changes.changed && data.codex.is_none() && changes.fresh.codex.is_none());
+    assert!(changes.observation.is_none());
     assert_eq!(c.next_delay(cfg, now), Some(Duration::ZERO));
     let next = c.begin(cfg, Trigger::Timer, now).unwrap();
     assert!(next.manual);
@@ -560,4 +563,30 @@ fn switching_accounts_accepts_earlier_deadlines_and_resets_only_codex_retry_stat
     let same = complete(&mut c, job, at.after(60), &mut data, Ok(new));
     assert!(!same.codex_cycles.account);
     assert_eq!(c.services[Provider::Codex as usize].windows[0].attempts, 3);
+}
+
+#[test]
+fn raw_observation_precedes_history_and_failures_have_no_payload() {
+    let (mut c, mut data, t) = (Controller::default(), AppUsageData::default(), clock());
+    for i in 0..2 {
+        let at = t.after(i);
+        let reset = t.after(18_000 + i).wall;
+        let batch = c.begin(config(), Trigger::Manual, at).unwrap();
+        let changes = complete(&mut c, batch, at, &mut data, Ok(sample(at, reset)));
+        let raw = changes.observation.unwrap();
+        assert_eq!(raw.at, usage_statistics::millis(at.wall));
+        assert_eq!(
+            raw.live.unwrap().windows[0].unwrap().reset,
+            Some(usage_statistics::millis(reset))
+        );
+        assert_eq!(
+            data.codex.unwrap().session.resets_at,
+            Some(t.after(18_000).wall)
+        );
+    }
+    let at = t.after(2);
+    let batch = c.begin(config(), Trigger::Manual, at).unwrap();
+    let changes = complete(&mut c, batch, at, &mut data, Err(PollError::RequestFailed));
+    assert!(changes.observation.unwrap().live.is_none());
+    assert!(changes.changed);
 }

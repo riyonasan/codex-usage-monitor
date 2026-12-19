@@ -203,6 +203,8 @@ pub struct Completed {
 
 #[derive(Default)]
 pub struct Changes {
+    /// Exact accepted sample before pace history normalizes jitter or thins it.
+    pub observation: Option<usage_statistics::Observation>,
     pub fresh: AppUsageData,
     pub snapshot: Option<Snapshot>,
     pub codex_cycles: CycleChanges,
@@ -327,6 +329,31 @@ impl Controller {
             return changes;
         }
         for (provider, mut reply) in completed.results {
+            if provider == Provider::Codex {
+                use usage_statistics::{millis, Live, Observation, Window};
+                changes.observation = match &reply {
+                    Reply::Data(u) => Some(Observation {
+                        at: millis(u.observed_at),
+                        live: Some(Live {
+                            account: u.codex_account.map(|id| id.statistics_input()),
+                            plan: u.codex_plan,
+                            windows: std::array::from_fn(|i| {
+                                let w = [u.session, u.weekly][i];
+                                w.percentage.map(|used| Window {
+                                    seconds: u.codex_window_seconds[i],
+                                    used,
+                                    reset: w.resets_at.map(millis),
+                                })
+                            }),
+                        }),
+                    }),
+                    Reply::Failed(..) => Some(Observation {
+                        at: millis(now.wall),
+                        live: None,
+                    }),
+                    Reply::Unchanged => None,
+                };
+            }
             // Normalize Codex deadlines once, after generation validation and
             // before they can reach the retry budget, notifications or UI.
             if let (Provider::Codex, Reply::Data(usage)) = (provider, &mut reply) {
