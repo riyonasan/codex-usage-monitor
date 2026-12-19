@@ -8,6 +8,7 @@ mod portuguese_brazil;
 mod russian;
 mod simplified_chinese;
 mod spanish;
+mod statistics;
 mod traditional_chinese;
 
 use windows::core::PWSTR;

@@ -1,12 +1,15 @@
 //! Local, platform-independent Codex usage statistics.
+mod efficiency;
 pub mod ingest;
+pub use efficiency::{elapsed_times, Hold, Rate, Snapshot};
+pub use intervals::{DAYS, MIN_A, MIN_DATES, MIN_SIMILAR, TARGET};
 mod intervals;
 mod scan;
 mod store;
 mod worker;
 
 use std::time::{SystemTime, UNIX_EPOCH};
-pub use worker::{Collector, Config, Live, Observation, Phase, Progress, Window};
+pub use worker::{Collector, Config, Coverage, Live, Observation, Phase, Progress, Window};
 
 pub fn millis(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)

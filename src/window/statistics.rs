@@ -1,6 +1,14 @@
 //! Win32 collection controls. The UI never opens the database or a rollout.
 use super::*;
-use usage_statistics::{Collector, Config, Fault, Phase, Progress};
+use usage_statistics::{
+    Collector, Config, Coverage, Fault, Hold, Phase, Progress, Snapshot, DAYS, MIN_DATES,
+    MIN_SIMILAR, TARGET,
+};
+
+mod display;
+pub(super) use display::{
+    badge, details, extra_width, normalize_windows, paint_badge, toggle, Badge,
+};
 
 pub(super) const MESSAGE: u32 = WM_APP + 5;
 pub(super) const FIRST: u16 = 130;
@@ -8,7 +16,9 @@ const INFO: u16 = 131;
 const UNKNOWN: u16 = 132;
 const PERIOD: u16 = 133;
 const DELETE: u16 = 137;
-pub(super) const LAST: u16 = 139;
+const EXTERNAL: u16 = 140;
+const UNSYNCED: u16 = 141;
+pub(super) const LAST: u16 = UNSYNCED;
 const BACKFILL: [u32; 4] = [7, 35, 90, 0];
 const ERASE: [u32; 3] = [7, 28, 0];
 
@@ -16,6 +26,8 @@ const ERASE: [u32; 3] = [7, 28, 0];
 #[serde(default)]
 pub(super) struct Options {
     pub enabled: bool,
+    pub show_efficiency: bool,
+    pub coverage: Coverage,
     pub days: u32,
     pub include_unknown: bool,
 }
@@ -23,6 +35,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             enabled: false,
+            show_efficiency: false,
+            coverage: Coverage::Unknown,
             days: 35,
             include_unknown: true,
         }
@@ -61,7 +75,7 @@ impl Statistics {
             ..Self::default()
         }
     }
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         matches!(self.progress.phase, Phase::Stopping | Phase::Erasing)
     }
     pub fn launch(&mut self, hwnd: HWND, erase: Option<u32>) {
@@ -85,7 +99,10 @@ impl Statistics {
                 }
             });
         match result {
-            Ok(c) => {
+            Ok(mut c) => {
+                if erase.is_none() && self.options.coverage != Coverage::Unknown {
+                    c.set_coverage(self.options.coverage, usage_statistics::now());
+                }
                 self.progress = if erase.is_some() {
                     Progress {
                         phase: Phase::Erasing,
@@ -136,59 +153,40 @@ impl Statistics {
     }
 }
 
-fn tr(language: LanguageId, ja: &'static str, en: &'static str) -> &'static str {
-    if language == LanguageId::Japanese {
-        ja
-    } else {
-        en
-    }
-}
 fn title(lang: LanguageId) -> &'static str {
-    tr(lang, "Codex の統計", "Codex statistics")
+    lang.stats().title
 }
 
 fn notice(lang: LanguageId) -> &'static str {
-    tr(lang,
-    "このPCの Codex ログ（アーカイブを含む）から、利用枠・応答別トークン数・実行条件・時間と仮名IDを端末内に保存します。本文や認証情報は保存せず、外部送信やモデル実行は行いません。\n\n元ログを消しても統計は残ります。表示を隠しても収集は続きます。このメニューから収集を停止し、期間別または全件を削除できます。削除期間は再取り込みしません。",
-    "Store quotas, response token counts, settings, timing and pseudonymous IDs from local Codex logs and archives on this PC. Statistics never store messages or credentials, upload data or run a model.\n\nRecords remain after source deletion. Hiding the display keeps collection running. Stop collection here to erase recent or all records. Erased periods are excluded from future imports.")
+    lang.stats().notice
 }
 
 fn range(lang: LanguageId, days: u32) -> String {
     if days == 0 {
-        tr(lang, "すべて", "All history").into()
-    } else if lang == LanguageId::Japanese {
-        format!("直近{days}日間")
+        lang.stats().all.into()
     } else {
-        format!("Last {days} days")
+        lang.stats().last.replace("{n}", &days.to_string())
     }
 }
 
 fn status(lang: LanguageId, p: &Progress) -> String {
     let label = match p.phase {
-        Phase::Starting => tr(lang, "準備中", "Starting"),
-        Phase::Scanning => tr(lang, "取り込み中", "Importing"),
-        Phase::Ready => tr(lang, "収集中", "Collecting"),
-        Phase::Incomplete => tr(
-            lang,
-            "一部読込失敗・再試行予定",
-            "Incomplete import · retry pending",
-        ),
-        Phase::Stopping => tr(lang, "停止中…", "Stopping…"),
-        Phase::Stopped => tr(lang, "収集オフ", "Collection off"),
-        Phase::Erasing => tr(lang, "削除中", "Erasing"),
-        Phase::Erased => tr(lang, "削除しました", "Erased"),
-        Phase::Retry => tr(lang, "自動再試行待ち", "Retry pending"),
-        Phase::Failed => tr(lang, "処理できませんでした", "Failed"),
+        Phase::Starting => lang.stats().starting,
+        Phase::Scanning => lang.stats().scanning,
+        Phase::Ready => lang.stats().ready,
+        Phase::Incomplete => lang.stats().incomplete,
+        Phase::Stopping => lang.stats().stopping,
+        Phase::Stopped => lang.stats().off,
+        Phase::Erasing => lang.stats().erasing,
+        Phase::Erased => lang.stats().erased,
+        Phase::Retry => lang.stats().retry,
+        Phase::Failed => lang.stats().failed,
     };
     let reason = match p.fault {
-        Some(Fault::NewerVersion) => tr(lang, "新しいDB形式", "Newer database format"),
-        Some(Fault::Key) => tr(lang, "仮名化鍵を確認してください", "Check the local key"),
-        Some(Fault::Busy) => tr(lang, "DB使用中", "Database busy"),
-        Some(_) => tr(
-            lang,
-            "保存先・空き容量を確認してください",
-            "Check storage and available space",
-        ),
+        Some(Fault::NewerVersion) => lang.stats().newer,
+        Some(Fault::Key) => lang.stats().key,
+        Some(Fault::Busy) => lang.stats().busy,
+        Some(_) => lang.stats().storage,
         None => "",
     };
     if !reason.is_empty() {
@@ -213,11 +211,11 @@ fn show_status(hwnd: HWND) {
     let info = format!(
         "{}\n{} {} · {} {}\n{} {}\n%LOCALAPPDATA%\\CodexUsage\\stats.sqlite3\n\n{}",
         status(lang, &p),
-        tr(lang, "読込エラー", "Read errors"),
+        lang.stats().errors,
         p.failed,
-        tr(lang, "欠測", "Missed"),
+        lang.stats().missed,
         p.missed,
-        tr(lang, "取り込み対象", "Import"),
+        lang.stats().import,
         range(lang, options.days),
         notice(lang)
     );
@@ -244,15 +242,32 @@ pub(super) fn consent(hwnd: HWND, lang: LanguageId, options: Options) -> bool {
         &format!(
             "{}\n\n{} {}\n%LOCALAPPDATA%\\CodexUsage\\stats.sqlite3\n\n{}",
             notice(lang),
-            tr(lang, "取り込み対象", "Import"),
+            lang.stats().import,
             range(lang, options.days),
-            tr(lang, "収集を開始しますか？", "Start collecting?")
+            lang.stats().ask_start
         ),
     )
 }
 
 pub(super) fn changed(hwnd: HWND) {
-    let alert = lock_state().as_mut().is_some_and(|s| s.statistics.update());
+    let (alert, visible, tooltip_changed) = {
+        let mut guard = lock_state();
+        let Some(s) = guard.as_mut() else { return };
+        let old = badge(s).map(|b| b.value);
+        let alert = s.statistics.update();
+        let new = badge(s).map(|b| b.value);
+        (alert, new.is_some(), old != new)
+    };
+    if tooltip_changed {
+        if let Some(icon) = tray_icon_data_from_state() {
+            tray_icon::update(hwnd, &icon.tooltip);
+        }
+    }
+    if visible {
+        render_layered();
+        schedule_countdown_timer();
+    }
+    hover::refresh(hwnd);
     if alert {
         show_status(hwnd);
     }
@@ -271,17 +286,15 @@ pub(super) fn command(hwnd: HWND, id: u16) {
         show_status(hwnd);
         return;
     }
-    if busy || (o.enabled && id != FIRST) {
+    if busy || (o.enabled && !matches!(id, FIRST | EXTERNAL | UNSYNCED)) {
         return;
     }
     if id == FIRST && !o.enabled && !consent(hwnd, lang, o) {
         return;
     }
-    let erase = if (DELETE..=LAST).contains(&id) {
+    let erase = if (DELETE..EXTERNAL).contains(&id) {
         let days = ERASE[(id - DELETE) as usize];
-        let msg=format!("{}\n\n{}",range(lang,days),tr(lang,
-           "この期間の統計を削除し、再取り込みを停止しますか？ 元のCodexログは変更しません。元に戻せません。",
-           "Erase these statistics and exclude this period from future imports? Source logs are unchanged. This cannot be undone."));
+        let msg = format!("{}\n\n{}", range(lang, days), lang.stats().ask_erase);
         if !confirm(hwnd, lang, &msg) {
             return;
         }
@@ -305,12 +318,29 @@ pub(super) fn command(hwnd: HWND, id: u16) {
                 stats.options.enabled = true;
                 stats.launch(hwnd, None);
             }
+        } else if matches!(id, EXTERNAL | UNSYNCED) {
+            let mode = if id == EXTERNAL {
+                Coverage::External
+            } else {
+                Coverage::Unsynced
+            };
+            stats.options.coverage = if o.coverage == mode {
+                Coverage::Unknown
+            } else {
+                mode
+            };
+            if let Some(c) = &mut stats.collector {
+                c.set_coverage(stats.options.coverage, usage_statistics::now());
+                stats.progress.snapshot = Snapshot::default();
+            }
         } else if id == UNKNOWN {
             stats.options.include_unknown = !o.include_unknown;
         } else if (PERIOD..DELETE).contains(&id) {
             stats.options.days = BACKFILL[(id - PERIOD) as usize];
         }
     }
+    render_layered();
+    sync_tray_icons(hwnd);
     if erase.is_none() {
         save_options(hwnd, lang, id == FIRST && o.enabled);
     }
@@ -319,14 +349,9 @@ pub(super) fn command(hwnd: HWND, id: u16) {
 pub(super) fn save_options(hwnd: HWND, lang: LanguageId, stopping: bool) {
     if !save_state_settings() {
         let message = if stopping {
-            tr(lang, "収集を停止しましたが、設定を保存できませんでした。次回起動時に収集が再開する可能性があります。設定ファイルの書き込み権限と空き容量を確認してください。",
-            "Collection stopped for this run. Settings could not be saved. Collection may resume at restart. Check write access and free space.")
+            lang.stats().stop_error
         } else {
-            tr(
-                lang,
-                "設定を保存できませんでした。次回起動時には以前の設定が使われます。",
-                "Settings could not be saved. The previous settings will apply on restart.",
-            )
+            lang.stats().save_error
         };
         show_info_message(hwnd, title(lang), message);
     }
@@ -360,9 +385,9 @@ pub(super) unsafe fn append(menu: HMENU, lang: LanguageId) {
     item(
         FIRST,
         if o.enabled {
-            tr(lang, "収集を停止", "Stop collection")
+            lang.stats().stop
         } else {
-            tr(lang, "収集を開始…", "Start collection…")
+            lang.stats().start
         },
         o.enabled,
         busy,
@@ -372,27 +397,31 @@ pub(super) unsafe fn append(menu: HMENU, lang: LanguageId) {
         &format!(
             "{} · {}…",
             status(lang, &p),
-            tr(lang, "保存先と詳細", "Storage & details").replace('&', "&&")
+            lang.stats().details.replace('&', "&&")
         ),
         false,
         false,
     );
     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-    let locked = o.enabled || busy;
     item(
-        UNKNOWN,
-        tr(
-            lang,
-            "区分不明の出力を参考値に含める",
-            "Include unclassified output (provisional)",
-        ),
-        o.include_unknown,
-        locked,
+        EXTERNAL,
+        lang.stats().external,
+        o.coverage == Coverage::External,
+        busy,
     );
+    item(
+        UNSYNCED,
+        lang.stats().unsynced,
+        o.coverage == Coverage::Unsynced,
+        busy,
+    );
+    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+    let locked = o.enabled || busy;
+    item(UNKNOWN, lang.stats().unknown, o.include_unknown, locked);
     for (i, &days) in BACKFILL.iter().enumerate() {
         item(
             PERIOD + i as u16,
-            &format!("{}  {}", tr(lang, "取り込み", "Import"), range(lang, days)),
+            &format!("{}  {}", lang.stats().import, range(lang, days)),
             o.days == days,
             locked,
         );
@@ -401,11 +430,7 @@ pub(super) unsafe fn append(menu: HMENU, lang: LanguageId) {
     for (i, &days) in ERASE.iter().enumerate() {
         item(
             DELETE + i as u16,
-            &format!(
-                "{}  {}…",
-                tr(lang, "統計を削除", "Erase statistics"),
-                range(lang, days)
-            ),
+            &format!("{}  {}…", lang.stats().erase, range(lang, days)),
             false,
             locked,
         );

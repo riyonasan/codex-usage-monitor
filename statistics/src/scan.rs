@@ -8,6 +8,7 @@ use super::{
 };
 use rusqlite::{params, OptionalExtension};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{BufRead, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -44,7 +45,31 @@ struct Cursor {
     retain_checkpoint: bool,
 }
 
-fn discover(dir: &Path, root: &Path, store: &Store, scan: &mut Scan, depth: usize) {
+// One covering-index read per scan, instead of a separate SQLite read
+// transaction and checkpoint blob lookup for each file on every live poll.
+type Signatures = HashMap<Id, (i64, i64, bool)>;
+
+fn signatures(store: &Store, since: i64) -> Result<Signatures> {
+    let mut stmt = store.db.prepare_cached(
+        "SELECT file_id,file_size,modified,status='undated'
+         FROM ingestion_state WHERE modified>=?1 AND since_ms<=?2 AND format=?3
+         AND status IN ('complete','undated')",
+    )?;
+    let rows = stmt.query_map(
+        params![since.saturating_mul(1_000_000), since, FORMAT],
+        |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn discover(
+    dir: &Path,
+    root: &Path,
+    store: &Store,
+    known: &Signatures,
+    scan: &mut Scan,
+    depth: usize,
+) {
     if depth > 12 {
         scan.failed += 1;
         return;
@@ -78,7 +103,7 @@ fn discover(dir: &Path, root: &Path, store: &Store, scan: &mut Scan, depth: usiz
         }
         let path = entry.path();
         if meta.is_dir() {
-            discover(&path, root, store, scan, depth + 1);
+            discover(&path, root, store, known, scan, depth + 1);
             continue;
         }
         let name = entry.file_name();
@@ -107,16 +132,11 @@ fn discover(dir: &Path, root: &Path, store: &Store, scan: &mut Scan, depth: usiz
                 .as_os_str()
                 .as_encoded_bytes(),
         );
-        match store::unchanged(&store.db, id, size, modified, scan.since) {
-            Ok(Some(undated_error)) => {
+        if let Some(&(bytes, time, undated_error)) = known.get(&id) {
+            if size == bytes && modified == time {
                 scan.failed += usize::from(undated_error);
                 continue;
             }
-            Err(_) => {
-                scan.failed += 1;
-                continue;
-            }
-            Ok(None) => {}
         }
         scan.files.push(Source {
             path,
@@ -287,7 +307,8 @@ impl Cursor {
 }
 
 impl Scan {
-    pub fn start(root: &Path, store: &Store, since: i64) -> Self {
+    pub fn start(root: &Path, store: &Store, since: i64) -> Result<Self> {
+        let known = signatures(store, since)?;
         let mut scan = Self {
             files: Vec::new(),
             cursor: None,
@@ -299,11 +320,11 @@ impl Scan {
             since,
         };
         for dir in ["sessions", "archived_sessions"] {
-            discover(&root.join(dir), root, store, &mut scan, 0);
+            discover(&root.join(dir), root, store, &known, &mut scan, 0);
         }
         scan.files.sort_by_key(|s| s.modified);
         scan.total = scan.files.len();
-        scan
+        Ok(scan)
     }
 
     pub fn step(&mut self, store: &mut Store) -> Result<bool> {

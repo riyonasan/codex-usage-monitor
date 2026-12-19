@@ -18,7 +18,7 @@ fn count(s: &Store, sql: &str) -> i64 {
     s.db.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 fn scan(s: &mut Store, root: &Path) -> Scan {
-    let mut scan = Scan::start(root, s, 0);
+    let mut scan = Scan::start(root, s, 0).unwrap();
     while !scan.step(s).unwrap() {}
     scan
 }
@@ -121,6 +121,24 @@ fn t6_partial_append_restart_and_transaction_crash() {
 }
 
 #[test]
+fn scan_signature_respects_a_longer_backfill_and_a_new_format() {
+    let (dir, path) = fixture();
+    fs::write(&path, sample()).unwrap();
+    let mut s = db(dir.path());
+    let mut limited = Scan::start(dir.path(), &s, 1767225604000).unwrap();
+    while !limited.step(&mut s).unwrap() {}
+    assert_eq!(count(&s, "SELECT count(*) FROM usage_events"), 0);
+    assert_eq!(Scan::start(dir.path(), &s, 1767225605000).unwrap().total, 0);
+    assert_eq!(scan(&mut s, dir.path()).total, 1);
+    assert_eq!(count(&s, "SELECT count(*) FROM usage_events"), 1);
+    assert_eq!(scan(&mut s, dir.path()).bytes, 0);
+    s.db.execute("UPDATE ingestion_state SET format=0", [])
+        .unwrap();
+    assert_eq!(scan(&mut s, dir.path()).total, 1);
+    assert_eq!(count(&s, "SELECT count(*) FROM usage_events"), 1);
+}
+
+#[test]
 fn archive_compress_truncate_replace_and_conflicts_are_idempotent() {
     let (d, path) = fixture();
     let mut s = db(d.path());
@@ -153,6 +171,54 @@ fn archive_compress_truncate_replace_and_conflicts_are_idempotent() {
     assert_eq!(count(&s, "SELECT count(*) FROM timings"), 2);
     assert_eq!(count(&s, "SELECT count(*) FROM quota_observations"), 1);
     assert_eq!(scan(&mut s, d.path()).total, 0);
+}
+
+#[test]
+fn v1_upgrade_preserves_raw_measurements_and_rolls_back_on_failure() {
+    let d = tempdir().unwrap();
+    let sample_id = [1u8; 16];
+    let device = db(d.path()).keys.id("device", b"local");
+    let path = d.path().join("stats.sqlite3");
+    // Use a separate file to construct exactly the previous commit's schema.
+    let old = d.path().join("old.db");
+    let v1 = Connection::open(&old).unwrap();
+    v1.execute_batch(include_str!("schema.sql")).unwrap();
+    v1.execute("INSERT INTO metadata VALUES(1,?1,'test','test')", [device])
+        .unwrap();
+    v1.execute(
+        "INSERT INTO quota_observations VALUES(?1,10080,10,'log','pro_lite',5,100,1,0)",
+        [sample_id],
+    )
+    .unwrap();
+    v1.execute_batch("CREATE TABLE quota_context(val INTEGER);")
+        .unwrap();
+    drop(v1);
+    fs::copy(old, &path).unwrap();
+    assert!(Store::open(d.path(), "test").is_err());
+    let old = Connection::open(path).unwrap();
+    assert_eq!(
+        old.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    old.execute_batch("DROP TABLE quota_context").unwrap();
+    drop(old);
+    let updated = db(d.path());
+    assert_eq!(count(&updated, "PRAGMA user_version"), 2);
+    assert_eq!(
+        count(
+            &updated,
+            "SELECT used=5 FROM quota_observations WHERE plan='prolite'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &updated,
+            "SELECT count(*) FROM intervals WHERE boundary IS NOT NULL"
+        ),
+        0
+    );
 }
 
 #[test]
@@ -308,6 +374,29 @@ fn observation(n: i64) -> Observation {
             ],
         }),
     }
+}
+
+#[test]
+fn short_coverage_declarations_between_polls_are_recorded_and_survive_stop() {
+    let d = tempdir().unwrap();
+    let mut c = Collector::start(config(d.path()), || {}).unwrap();
+    wait_for(&c, |p| p.phase == Phase::Ready);
+    c.submit(observation(0));
+    c.set_coverage(Coverage::External, 1767225600100);
+    c.set_coverage(Coverage::Unsynced, 1767225600200);
+    c.set_coverage(Coverage::Unknown, 1767225600300);
+    assert!(c.progress().snapshot.adjusted.is_none());
+    c.submit(observation(500));
+    c.stop();
+    wait_for(&c, |p| p.phase == Phase::Stopped);
+    let s = db(d.path());
+    assert_eq!(count(&s,"SELECT count(*) FROM gaps WHERE reason='External' AND start_ms=1767225600100 AND end_ms=1767225600200"),1);
+    assert_eq!(count(&s,"SELECT count(*) FROM gaps WHERE reason='Unsynced' AND start_ms=1767225600200 AND end_ms=1767225600300"),1);
+    assert_eq!(
+        count(&s, "SELECT count(*) FROM gaps WHERE reason='PollFailed'"),
+        0
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM quota_observations"), 2);
 }
 
 #[test]
@@ -498,7 +587,7 @@ fn t6_replacement_during_a_read_does_not_advance_the_new_file() {
     let old = first + &row(5, "other", json!({})).repeat(2200);
     fs::write(&path, &old).unwrap();
     let mut s = db(d.path());
-    let mut active = Scan::start(d.path(), &s, 0);
+    let mut active = Scan::start(d.path(), &s, 0).unwrap();
     assert!(!active.step(&mut s).unwrap());
     fs::rename(&path, path.with_extension("old")).unwrap();
     let replacement = header() + &response(6, 40) + &row(5, "other", json!({})).repeat(2300);
@@ -518,7 +607,7 @@ fn t8_unknown_failure_persists_until_repair_and_never_publishes_a_baseline() {
     drop(s);
     let mut c = Collector::start(config(d.path()), || {}).unwrap();
     wait_for(&c, |p| {
-        p.phase == Phase::Incomplete && p.failed > 0 && p.current_pt.is_none()
+        p.phase == Phase::Incomplete && p.failed > 0 && p.snapshot.measured.is_none()
     });
     fs::write(&path, sample()).unwrap();
     let mut sample = observation(6000);
@@ -560,7 +649,7 @@ fn local_replay() {
     let mut s = db(d.path());
     let from = now() - 65 * DAY;
     let started = Instant::now();
-    let mut first = Scan::start(&root, &s, from);
+    let mut first = Scan::start(&root, &s, from).unwrap();
     while !first.step(&mut s).unwrap() {}
     println!(
         "first scan: {} files, {} file/batch failures, {} decoded MiB, {} ms",
@@ -577,7 +666,7 @@ fn local_replay() {
         count(&s, "SELECT count(*) FROM usage_events WHERE conflict")
     );
     let started = Instant::now();
-    let mut next = Scan::start(&root, &s, from);
+    let mut next = Scan::start(&root, &s, from).unwrap();
     while !next.step(&mut s).unwrap() {}
     println!(
         "incremental: {} changed files, {} decoded bytes, {} ms",
@@ -585,4 +674,5 @@ fn local_replay() {
         next.bytes,
         started.elapsed().as_millis()
     );
+    efficiency::tests::replay(&s.db, now());
 }

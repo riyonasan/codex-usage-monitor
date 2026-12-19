@@ -44,27 +44,31 @@ impl Store {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_millis(100))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 1 {
+        if !(0..=2).contains(&version) {
             return Err(Fault::NewerVersion);
         }
         let keys = load_key(dir, existing && version != 0)?;
         db.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA cache_size=-2048;",
         )?;
-        if version == 0 {
-            let tx = db.transaction()?;
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.execute(
-                "INSERT INTO metadata VALUES(1,?1,?2,?3)",
-                params![keys.id("device", b"local"), std::env::consts::OS, app],
-            )?;
-            tx.commit()?;
-        } else {
+        if version != 0 {
             let device: Id =
                 db.query_row("SELECT device FROM metadata WHERE id=1", [], |r| r.get(0))?;
             if device != keys.id("device", b"local") {
                 return Err(Fault::Key);
             }
+        }
+        if version < 2 {
+            let tx = db.transaction()?;
+            if version == 0 {
+                tx.execute_batch(include_str!("schema.sql"))?;
+                tx.execute(
+                    "INSERT INTO metadata VALUES(1,?1,?2,?3)",
+                    params![keys.id("device", b"local"), std::env::consts::OS, app],
+                )?;
+            }
+            tx.execute_batch(include_str!("schema-v2.sql"))?;
+            tx.commit()?;
         }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         let excluded = db
@@ -427,23 +431,6 @@ pub(crate) fn persist(
         }
     }
     Ok(())
-}
-
-pub(crate) fn unchanged(
-    db: &Connection,
-    id: Id,
-    size: i64,
-    modified: i64,
-    since: i64,
-) -> Result<Option<bool>> {
-    use rusqlite::OptionalExtension;
-    Ok(db
-        .prepare_cached(
-            "SELECT status='undated' FROM ingestion_state WHERE file_id=?1 AND file_size=?2
-        AND modified=?3 AND since_ms<=?4 AND format=?5 AND status IN ('complete','undated')",
-        )?
-        .query_row(params![id, size, modified, since, FORMAT], |r| r.get(0))
-        .optional()?)
 }
 
 pub(crate) fn invalidate(tx: &Transaction<'_>) -> Result<()> {

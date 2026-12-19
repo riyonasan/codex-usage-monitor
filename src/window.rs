@@ -26,6 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod hover;
 mod statistics;
 
 use crate::diagnose;
@@ -151,6 +152,7 @@ const IDM_MODEL_CODEX: u16 = 61;
 const IDM_MODEL_ANTIGRAVITY: u16 = 62;
 const IDM_SHOW_SESSION_WINDOW: u16 = 71;
 const IDM_SHOW_WEEKLY_WINDOW: u16 = 72;
+const IDM_SHOW_EFFICIENCY: u16 = 73;
 const IDM_ALERT_OFF: u16 = 80;
 const IDM_ALERT_10: u16 = 81;
 const IDM_ALERT_20: u16 = 82;
@@ -596,9 +598,12 @@ fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
     if !settings.show_claude_code && !settings.show_codex && !settings.show_antigravity {
         settings.show_codex = true;
     }
-    if !settings.show_session_window && !settings.show_weekly_window {
-        settings.show_session_window = true;
-    }
+    statistics::normalize_windows(
+        &mut settings.show_session_window,
+        &mut settings.show_weekly_window,
+        settings.show_codex && !settings.show_claude_code && !settings.show_antigravity,
+        settings.statistics.show_efficiency,
+    );
     if !matches!(settings.alert_threshold_percent, 0 | 10 | 20 | 30) {
         settings.alert_threshold_percent = 0;
     }
@@ -1012,6 +1017,12 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
                     s.show_weekly_window,
                 ));
             }
+            if let Some(b) = statistics::badge(s) {
+                if !s.show_session_window && !s.show_weekly_window {
+                    services.pop();
+                }
+                services.push(format!("Codex {} {}", s.language.stats().short, b.value));
+            }
             if s.show_antigravity {
                 services.push(service_tooltip(
                     strings.antigravity_model,
@@ -1050,6 +1061,7 @@ fn sync_tray_icons(hwnd: HWND) {
 }
 
 fn toggle_widget_visibility(hwnd: HWND) {
+    hover::dismiss(hwnd);
     let new_visible = {
         let mut state = lock_state();
         if let Some(s) = state.as_mut() {
@@ -1429,9 +1441,13 @@ fn pace_details() -> (String, String) {
     };
     let strings = s.language.strings();
     let now = SystemTime::now();
-    let details = s
+    let mut details = s
         .codex_snapshot(now)
         .details(strings, now, format_precise_reset_time);
+    if let Some(text) = statistics::details(s) {
+        details.push_str("\n\n");
+        details.push_str(&text);
+    }
     (format!("Codex Usage — {}", strings.pace.menu), details)
 }
 
@@ -1946,23 +1962,19 @@ fn total_widget_width_for_state(state: &AppState) -> i32 {
             state.show_antigravity,
         ),
         state.language,
+    ) + statistics::extra_width(
+        state.show_codex,
+        state.show_session_window,
+        state.show_weekly_window,
+        state.statistics.options.show_efficiency,
     )
 }
 
 fn total_widget_width() -> i32 {
-    let (active_models, language) = {
-        let state = lock_state();
-        state
-            .as_ref()
-            .map(|s| {
-                (
-                    active_model_count(s.show_claude_code, s.show_codex, s.show_antigravity),
-                    s.language,
-                )
-            })
-            .unwrap_or((1, LanguageId::English))
-    };
-    total_widget_width_for(active_models, language)
+    lock_state()
+        .as_ref()
+        .map(total_widget_width_for_state)
+        .unwrap_or_else(|| total_widget_width_for(1, LanguageId::English))
 }
 
 fn claude_accent_color() -> Color {
@@ -2112,7 +2124,13 @@ pub fn run() {
             WS_POPUP,
             0,
             0,
-            total_widget_width_for(initial_model_count, language),
+            total_widget_width_for(initial_model_count, language)
+                + statistics::extra_width(
+                    settings.show_codex,
+                    settings.show_session_window,
+                    settings.show_weekly_window,
+                    settings.statistics.show_efficiency,
+                ),
             sc(WIDGET_HEIGHT),
             HWND::default(),
             HMENU::default(),
@@ -2299,6 +2317,7 @@ fn render_layered() {
         show_antigravity,
         show_session_window,
         show_weekly_window,
+        efficiency,
     ) = {
         let state = lock_state();
         match state.as_ref() {
@@ -2324,6 +2343,7 @@ fn render_layered() {
                 s.show_antigravity,
                 s.show_session_window,
                 s.show_weekly_window,
+                statistics::badge(s),
             ),
             None => return,
         }
@@ -2421,6 +2441,7 @@ fn render_layered() {
             show_antigravity,
             show_session_window,
             show_weekly_window,
+            efficiency.as_ref(),
             &codex_accent,
             &antigravity_accent,
         );
@@ -2654,6 +2675,7 @@ fn paint_content(
     show_antigravity: bool,
     show_session_window: bool,
     show_weekly_window: bool,
+    efficiency: Option<&statistics::Badge>,
     codex_accent: &Color,
     antigravity_accent: &Color,
 ) {
@@ -2744,7 +2766,7 @@ fn paint_content(
             draw_row(
                 hdc,
                 content_x,
-                if show_weekly_window {
+                if show_weekly_window || efficiency.is_some() {
                     row1_y
                 } else {
                     single_row_y
@@ -2780,6 +2802,8 @@ fn paint_content(
                 content_x,
                 if show_session_window {
                     row2_y
+                } else if efficiency.is_some() {
+                    row1_y
                 } else {
                     single_row_y
                 },
@@ -2809,6 +2833,21 @@ fn paint_content(
             );
         }
 
+        if let Some(badge) = efficiency {
+            statistics::paint_badge(
+                hdc,
+                width,
+                content_x,
+                row1_y,
+                row2_y,
+                single_row_y,
+                show_session_window,
+                show_weekly_window,
+                language,
+                badge,
+                *text_color,
+            );
+        }
         SelectObject(hdc, old_font);
         let _ = DeleteObject(font);
     }
@@ -2934,7 +2973,22 @@ fn accept_poll(hwnd: HWND, completed: polling::Completed) -> bool {
         let config = s.poll_config();
         let mut data = s.data.unwrap_or_default();
         let changes = s.polling.accept(completed, config, &mut data, Clock::now());
-        if let (Some(c), Some(raw)) = (&s.statistics.collector, changes.observation) {
+        if let (Some(c), Some(raw)) = (&mut s.statistics.collector, changes.observation) {
+            let previous = s.data.and_then(|d| d.codex);
+            if changes.codex_cycles.account
+                || changes.codex_cycles.weekly
+                || raw.live.is_none_or(|v| {
+                    v.account.is_none()
+                        || v.plan.is_none()
+                        || v.windows[1].is_none_or(|w| !w.valid_weekly(raw.at))
+                        || previous.is_none_or(|p| {
+                            p.codex_plan != v.plan
+                                || p.codex_account.map(|a| a.statistics_input()) != v.account
+                        })
+                })
+            {
+                s.statistics.progress.snapshot = usage_statistics::Snapshot::default();
+            }
             c.submit(raw);
         }
         if !changes.changed {
@@ -3022,7 +3076,10 @@ fn schedule_countdown_timer() {
     let stale = s
         .pace_snapshot
         .until_stale(SystemTime::now(), s.poll_interval_ms);
-    let next = delays.chain(stale).min();
+    let expiry = s.statistics.progress.snapshot.expires - usage_statistics::now();
+    let statistics_delay = (s.show_codex && s.statistics.options.enabled && expiry > 0)
+        .then(|| Duration::from_millis(expiry as u64));
+    let next = delays.chain(stale).chain(statistics_delay).min();
     drop(state);
     unsafe {
         let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
@@ -3059,6 +3116,7 @@ fn check_theme_change() {
 
 fn check_language_change() {
     if update_language_change() {
+        position_at_taskbar();
         render_layered();
     }
 }
@@ -3074,8 +3132,14 @@ fn update_display() {
     // balance appears/disappears. Do not rebuild tray icons every second.
     let missing = |s: &AppState| (s.codex_session_text == "--", s.codex_weekly_text == "--");
     let before = missing(s);
+    let snap = &mut s.statistics.progress.snapshot;
+    let expired =
+        snap.end != 0 && snap.at(usage_statistics::now()).hold == usage_statistics::Hold::Stale;
+    if expired {
+        *snap = snap.at(usage_statistics::now());
+    }
     refresh_usage_texts(s);
-    if s.show_codex && missing(s) != before {
+    if s.show_codex && (missing(s) != before || expired) {
         let hwnd = s.hwnd.to_hwnd();
         drop(state);
         if let Some(icon) = tray_icon_data_from_state() {
@@ -3314,6 +3378,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_DISPLAYCHANGE | WM_DPICHANGED_MSG | WM_SETTINGCHANGE => {
+            hover::dismiss(hwnd);
             if diagnose::is_enabled() {
                 let label = match msg {
                     WM_DISPLAYCHANGE => "WM_DISPLAYCHANGE",
@@ -3356,6 +3421,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_POLL => request_poll(hwnd, Trigger::Timer),
                 TIMER_COUNTDOWN => {
                     update_display();
+                    hover::refresh(hwnd);
                     render_layered();
                     schedule_countdown_timer();
                 }
@@ -3377,6 +3443,7 @@ unsafe extern "system" fn wnd_proc(
             check_theme_change();
             check_language_change();
             render_layered();
+            hover::refresh(hwnd);
             schedule_countdown_timer();
             suppress_tray_reposition_for(Duration::from_millis(
                 TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS,
@@ -3405,7 +3472,24 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        hover::HOVER => {
+            hover::show(hwnd);
+            LRESULT(0)
+        }
+        hover::LEAVE => {
+            hover::dismiss(hwnd);
+            LRESULT(0)
+        }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            hover::dismiss(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_RBUTTONDOWN | WM_CANCELMODE | WM_ENTERMENULOOP | WM_MOVE | WM_SIZE => {
+            hover::dismiss(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_LBUTTONDOWN => {
+            hover::dismiss(hwnd);
             let client_x = (lparam.0 & 0xFFFF) as i16 as i32;
             let client_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if !is_drag_handle_point(client_x, client_y) {
@@ -3429,6 +3513,9 @@ unsafe extern "system" fn wnd_proc(
                 let state = lock_state();
                 state.as_ref().map(|s| s.dragging).unwrap_or(false)
             };
+            if !is_dragging {
+                hover::track(hwnd);
+            }
             if is_dragging {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -3567,6 +3654,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_COMMAND => {
+            hover::dismiss(hwnd);
             let id = wparam.0 as u16;
             match id {
                 statistics::FIRST..=statistics::LAST => statistics::command(hwnd, id),
@@ -3684,28 +3772,8 @@ unsafe extern "system" fn wnd_proc(
                     save_state_settings();
                     schedule_countdown_timer();
                 }
-                IDM_SHOW_SESSION_WINDOW | IDM_SHOW_WEEKLY_WINDOW => {
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            match id {
-                                IDM_SHOW_SESSION_WINDOW
-                                    if s.show_weekly_window || !s.show_session_window =>
-                                {
-                                    s.show_session_window = !s.show_session_window;
-                                }
-                                IDM_SHOW_WEEKLY_WINDOW
-                                    if s.show_session_window || !s.show_weekly_window =>
-                                {
-                                    s.show_weekly_window = !s.show_weekly_window;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    save_state_settings();
-                    render_layered();
-                    sync_tray_icons(hwnd);
+                IDM_SHOW_SESSION_WINDOW | IDM_SHOW_WEEKLY_WINDOW | IDM_SHOW_EFFICIENCY => {
+                    statistics::toggle(hwnd, id)
                 }
                 IDM_ALERT_OFF | IDM_ALERT_10 | IDM_ALERT_20 | IDM_ALERT_30 => {
                     let threshold = match id {
@@ -3757,6 +3825,16 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
                                 _ => {}
+                            }
+                            statistics::normalize_windows(
+                                &mut s.show_session_window,
+                                &mut s.show_weekly_window,
+                                s.show_codex && !s.show_claude_code && !s.show_antigravity,
+                                s.statistics.options.show_efficiency,
+                            );
+                            if !s.show_codex {
+                                s.statistics.progress.snapshot =
+                                    usage_statistics::Snapshot::default();
                             }
                             if let Some(data) = s.data.as_mut() {
                                 if !s.show_claude_code {
@@ -3812,6 +3890,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     save_state_settings();
+                    position_at_taskbar();
                     render_layered();
                 }
                 id if id == tray_icon::IDM_TOGGLE_WIDGET => {
@@ -3839,6 +3918,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            hover::dismiss(hwnd);
             let hook = {
                 let state = lock_state();
                 state.as_ref().and_then(|s| s.win_event_hook)
@@ -3863,6 +3943,7 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn show_context_menu(hwnd: HWND) {
+    hover::dismiss(hwnd);
     unsafe {
         let (
             current_interval,
@@ -4024,14 +4105,9 @@ fn show_context_menu(hwnd: HWND) {
             PCWSTR::from_raw(models_label.as_ptr()),
         );
 
-        // Usage window visibility submenu. Keep at least one window enabled.
+        // Display choices are independent from collection.
         let usage_menu = CreatePopupMenu().unwrap();
-        let session_label =
-            native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
-                "5 小时额度"
-            } else {
-                "5-hour quota"
-            });
+        let session_label = native_interop::wide_str(language.stats().session);
         let session_flags = if show_session_window {
             MF_CHECKED
         } else {
@@ -4043,11 +4119,7 @@ fn show_context_menu(hwnd: HWND) {
             IDM_SHOW_SESSION_WINDOW as usize,
             PCWSTR::from_raw(session_label.as_ptr()),
         );
-        let weekly_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
-            "每周额度"
-        } else {
-            "Weekly quota"
-        });
+        let weekly_label = native_interop::wide_str(language.stats().weekly);
         let weekly_flags = if show_weekly_window {
             MF_CHECKED
         } else {
@@ -4059,11 +4131,28 @@ fn show_context_menu(hwnd: HWND) {
             IDM_SHOW_WEEKLY_WINDOW as usize,
             PCWSTR::from_raw(weekly_label.as_ptr()),
         );
-        let usage_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
-            "显示用量"
-        } else {
-            "Usage display"
-        });
+        if !gdiplus_text_enabled() {
+            let (checked, busy) = lock_state()
+                .as_ref()
+                .map(|s| (s.statistics.options.show_efficiency, s.statistics.busy()))
+                .unwrap_or_default();
+            let mut flags = if checked {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            };
+            if !show_codex || busy {
+                flags |= MF_GRAYED;
+            }
+            let name = native_interop::wide_str(language.stats().adjusted);
+            let _ = AppendMenuW(
+                usage_menu,
+                flags,
+                IDM_SHOW_EFFICIENCY as usize,
+                PCWSTR(name.as_ptr()),
+            );
+        }
+        let usage_label = native_interop::wide_str(language.stats().display);
         let _ = AppendMenuW(
             menu,
             MF_POPUP,
@@ -4362,6 +4451,7 @@ fn paint(hdc: HDC, hwnd: HWND) {
         show_antigravity,
         show_session_window,
         show_weekly_window,
+        efficiency,
     ) = {
         let state = lock_state();
         match state.as_ref() {
@@ -4385,6 +4475,7 @@ fn paint(hdc: HDC, hwnd: HWND) {
                 s.show_antigravity,
                 s.show_session_window,
                 s.show_weekly_window,
+                statistics::badge(s),
             ),
             None => return,
         }
@@ -4450,6 +4541,7 @@ fn paint(hdc: HDC, hwnd: HWND) {
             show_antigravity,
             show_session_window,
             show_weekly_window,
+            efficiency.as_ref(),
             &codex_accent,
             &antigravity_accent,
         );

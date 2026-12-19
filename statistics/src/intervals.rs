@@ -3,7 +3,15 @@
 use super::{ingest::Id, Result, DAY};
 use rusqlite::{params, Connection};
 
-pub const RULE: i64 = 1;
+pub const RULE: i64 = 2;
+pub const WEEK: i64 = 10080;
+pub const MIN_SIMILAR: usize = 3;
+pub const MIN_DATES: usize = 2;
+pub const MIX_LIMIT: f64 = 0.15;
+pub const MAJOR: f64 = 0.10;
+pub const UNCORROBORATED: f64 = 0.15;
+pub const INPUT_RATIO: (f64, f64) = (0.67, 1.50);
+pub const STALE_MS: i64 = 2 * 60 * 60 * 1000;
 pub const TARGET: f64 = 10.0;
 pub const MIN_A: f64 = 5.0;
 pub const DAYS: i64 = 28;
@@ -27,12 +35,20 @@ pub struct Point {
     pub live: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    Missing,
+    External,
+    Unsynced,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Period {
     pub start: Point,
     pub end: Point,
     pub current: bool,
-    pub gap: bool,
+    pub gap: Option<Gap>,
+    pub regular: bool,
     pub boundary: Boundary,
 }
 
@@ -55,7 +71,7 @@ fn epochs(data: &[Point]) -> Vec<(Boundary, Vec<Point>)> {
         let boundary = if let Some((_, group)) = groups.last() {
             let prev = group[group.len() - 1];
             if !same_deadline(group[0], p) {
-                if p.at + JITTER >= prev.reset && p.reset > prev.reset {
+                if p.at.saturating_add(JITTER) >= prev.reset && p.reset > prev.reset {
                     Boundary::Reset
                 } else {
                     Boundary::Discontinuity
@@ -95,105 +111,185 @@ fn epochs(data: &[Point]) -> Vec<(Boundary, Vec<Point>)> {
     groups
 }
 
-fn partition(data: &[Point], gaps: &[(i64, i64)]) -> Vec<Period> {
+type GapSpan = (i64, i64, Gap);
+
+// Generate each endpoint at most once. The regular partition is fixed before
+// examining output. Additional candidates may move a rejected historical end
+// back one observed level. The caller never accepts overlapping references.
+fn candidates(data: &[Point], gaps: &[GapSpan]) -> Vec<Period> {
     let mut periods = Vec::new();
     let mut earliest = 0;
     for (boundary, group) in epochs(data).into_iter().rev() {
-        let mut end_index = group.len() - 1;
+        let mut end_ix = group.len() - 1;
+        let mut next_regular = end_ix;
         loop {
             let current = periods.is_empty();
-            let end = group[end_index];
+            let end = group[end_ix];
             let limit = earliest.max(end.at - MAX_SPAN);
-            let mut j = end_index;
-            while j > 0 && group[j - 1].at >= limit && end.used - group[j].used < TARGET {
-                j -= 1;
+            let prefix = &group[..=end_ix];
+            let eligible = prefix.partition_point(|p| end.used - p.used >= TARGET);
+            let start_ix = eligible
+                .saturating_sub(1)
+                .max(prefix.partition_point(|p| p.at < limit));
+            if start_ix > end_ix {
+                break;
             }
-            let start = group[j];
+            let start = group[start_ix];
             if !current && end.used - start.used < TARGET {
                 break;
             }
             if current {
                 earliest = start.at - DAYS * DAY;
             }
-            let gap = gaps.iter().any(|&(a, b)| b > start.at && a <= end.at);
+            let regular = end_ix == next_regular;
+            if regular {
+                next_regular = start_ix;
+            }
+            let gap = gaps
+                .iter()
+                .find(|&&(a, b, _)| b > start.at && a <= end.at)
+                .map(|g| g.2);
             periods.push(Period {
                 start,
                 end,
                 current,
+                regular,
                 gap,
                 boundary,
             });
-            if j == 0 {
-                break;
+            if current {
+                if start_ix == 0 {
+                    break;
+                }
+                end_ix = start_ix;
+            } else {
+                let lower = prefix.partition_point(|p| p.used < end.used);
+                if lower == 0 {
+                    break;
+                }
+                end_ix = lower - 1;
             }
-            end_index = j;
         }
     }
     periods
 }
 
-pub(crate) fn read(
-    db: &Connection,
-    account: Id,
-    minutes: i64,
-    plan: &str,
-    as_of: i64,
-) -> Result<Vec<Period>> {
-    // Changing account in the live provider, or changing the known plan,
-    // separates baselines even when the same account later returns.
-    let since = as_of - (DAYS + 7) * DAY;
-    let mut from = since;
-    for (sql,args) in [
-        ("SELECT max(at_ms) FROM quota_observations WHERE source='live' AND account<>?1 AND at_ms BETWEEN ?2 AND ?3",params![account,since,as_of]),
-        ("SELECT max(at_ms) FROM quota_observations WHERE account=?1 AND at_ms BETWEEN ?2 AND ?3 AND minutes=?4 AND plan IS NOT NULL AND plan<>?5",params![account,since,as_of,minutes,plan])
-    ]{
-        let boundary:Option<i64>=db.query_row(sql,args,|row|row.get(0))?;
-        if let Some(at)=boundary{from=from.max(at+1);}
-    }
-    let mut query = db.prepare_cached(
-        "SELECT at_ms,used,reset_ms,step,source='live',conflict,plan FROM quota_observations
+#[derive(Default)]
+pub(crate) struct Timeline {
+    data: Vec<Point>,
+    invalid: Vec<GapSpan>,
+}
+
+impl Timeline {
+    pub fn read(
+        &mut self,
+        db: &Connection,
+        account: Id,
+        plan: &str,
+        as_of: i64,
+        after: Option<i64>,
+    ) -> Result<Vec<Period>> {
+        let minutes = WEEK;
+        let since = as_of - (DAYS + 7) * DAY;
+        let mut from = after.map_or(since, |t| since.max(t.saturating_add(1)));
+        let mut cutoff = since;
+        // A change can be observed even if that plan exposes only a short
+        // window. Check every known contract and every live account.
+        let switched: Option<i64> = db.query_row(
+            "SELECT max(at_ms) FROM quota_observations
+             WHERE source='live' AND at_ms BETWEEN ?2 AND ?3
+               AND account<>?1",
+            params![account, from, as_of],
+            |r| r.get(0),
+        )?;
+        let other_plan: Option<i64> = db.query_row(
+            "SELECT max(at_ms) FROM quota_observations
+             WHERE account=?1 AND at_ms BETWEEN ?2 AND ?3 AND plan<>?4",
+            params![account, from, as_of, plan],
+            |r| r.get(0),
+        )?;
+        if let Some(at) = switched.max(other_plan) {
+            cutoff = cutoff.max(at.saturating_add(1));
+        }
+        from = from.max(cutoff);
+        self.data.retain(|p| p.at >= cutoff);
+        self.invalid.retain(|g| g.1 >= cutoff);
+        let mut query = db.prepare_cached(
+            "SELECT at_ms,used,reset_ms,step,source='live',conflict,plan FROM quota_observations
         WHERE account=?1 AND minutes=?2 AND at_ms BETWEEN ?3 AND ?4 ORDER BY at_ms,source",
-    )?;
-    let rows = query.query_map(params![account, minutes, from, as_of], |r| {
-        Ok((
-            Point {
-                at: r.get(0)?,
-                used: r.get(1)?,
-                reset: r.get::<_, Option<i64>>(2)?.unwrap_or_default(),
-                step: r.get(3)?,
-                live: r.get(4)?,
-            },
-            r.get::<_, bool>(5)?,
-            r.get::<_, Option<String>>(6)?,
-        ))
-    })?;
-    let mut data: Vec<Point> = Vec::new();
-    let mut gaps = Vec::new();
-    for row in rows {
-        let (p, conflict, source_plan) = row?;
-        if data.last().is_some_and(|old| old.at == p.at && old.live) {
-            continue;
-        }
-        if conflict
-            || p.reset <= p.at
-            || p.reset > p.at + minutes * 60_000 + JITTER
-            || source_plan.as_deref() != Some(plan)
-        {
-            if p.live || conflict {
-                gaps.push((p.at, p.at));
+        )?;
+        let rows = query.query_map(params![account, minutes, from, as_of], |r| {
+            Ok((
+                Point {
+                    at: r.get(0)?,
+                    used: r.get(1)?,
+                    reset: r.get::<_, Option<i64>>(2)?.unwrap_or_default(),
+                    step: r.get(3)?,
+                    live: r.get(4)?,
+                },
+                r.get::<_, bool>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let data = &mut self.data;
+        for row in rows {
+            let (p, conflict, source_plan) = row?;
+            if data.last().is_some_and(|old| old.at == p.at && old.live) {
+                continue;
             }
-            continue;
+            if conflict
+                || p.reset <= p.at
+                || p.reset > p.at + minutes * 60_000 + JITTER
+                || source_plan.as_deref() != Some(plan)
+            {
+                if p.live || conflict {
+                    self.invalid.push((p.at, p.at, Gap::Missing));
+                }
+                continue;
+            }
+            // Repeated log echoes are not independent endpoint measurements.
+            if !p.live
+                && data
+                    .last()
+                    .is_some_and(|prev| prev.used == p.used && prev.reset == p.reset)
+            {
+                continue;
+            }
+            data.push(p);
         }
-        data.push(p);
+
+        let mut gaps = self.invalid.clone();
+        let mut stmt=db.prepare_cached("SELECT start_ms,end_ms,reason FROM gaps WHERE end_ms>=?2 AND start_ms<=?3 AND (account=?1 OR account=zeroblob(16))
+        UNION ALL SELECT start_ms,end_ms,'Erased' FROM exclusions WHERE end_ms>=?2 AND start_ms<=?3")?;
+        for row in stmt.query_map(params![account, cutoff, as_of], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                match r.get::<_, String>(2)?.as_str() {
+                    "External" => Gap::External,
+                    "Unsynced" => Gap::Unsynced,
+                    _ => Gap::Missing,
+                },
+            ))
+        })? {
+            gaps.push(row?);
+        }
+        Ok(candidates(data, &gaps))
     }
-    let mut stmt=db.prepare_cached("SELECT start_ms,end_ms FROM gaps WHERE end_ms>=?2 AND start_ms<=?3 AND (account=?1 OR account=zeroblob(16))
-        UNION ALL SELECT start_ms,end_ms FROM exclusions WHERE end_ms>=?2 AND start_ms<=?3")?;
-    for row in stmt.query_map(params![account, from, as_of], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })? {
-        gaps.push(row?);
-    }
-    Ok(partition(&data, &gaps))
+}
+
+#[cfg(test)]
+fn partition(data: &[Point], gaps: &[(i64, i64)]) -> Vec<Period> {
+    candidates(
+        data,
+        &gaps
+            .iter()
+            .map(|&(a, b)| (a, b, Gap::Missing))
+            .collect::<Vec<_>>(),
+    )
+    .into_iter()
+    .filter(|p| p.regular)
+    .collect()
 }
 
 #[cfg(test)]
@@ -234,7 +330,7 @@ mod tests {
         );
         assert_eq!(ranges[0].pt(), 13.);
         assert_eq!(ranges[1].pt(), 16.);
-        assert!(!ranges[0].gap && ranges[1].gap);
+        assert!(ranges[0].gap.is_none() && ranges[1].gap.is_some());
         assert_eq!(ranges[0].start.at, ranges[1].end.at);
     }
 

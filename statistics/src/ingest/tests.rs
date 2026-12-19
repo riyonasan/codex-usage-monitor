@@ -3,6 +3,14 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::Cursor;
 
+#[test]
+fn plan_spelling_does_not_create_a_false_contract_boundary() {
+    assert_eq!(plan("pro_lite"), Some("prolite"));
+    assert_eq!(plan("prolite"), plan("pro_lite"));
+    assert_ne!(plan("pro_lite"), plan("pro"));
+    assert_eq!(plan("future-plan"), None);
+}
+
 fn line(kind: &str, payload: Value) -> String {
     format!(
         "{}\n",

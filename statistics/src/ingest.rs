@@ -209,13 +209,14 @@ fn version(v: &Value) -> Option<String> {
 }
 
 pub fn plan(s: &str) -> Option<&'static str> {
+    // JSONL and live readings can spell the same plan differently.
+    let s = if s == "pro_lite" { "prolite" } else { s };
     [
         "free",
         "go",
         "plus",
         "pro",
         "prolite",
-        "pro_lite",
         "team",
         "business",
         "enterprise",
