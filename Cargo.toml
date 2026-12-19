@@ -16,7 +16,12 @@ InternalName = "CodexUsage"
 Comments = "Derived from Claude Code Usage Monitor under the MIT License"
 LegalCopyright = "Original copyright (C) 2026 Code Zeno Pty Ltd; modifications (C) 2026 Ray, riyonasan"
 
+[workspace]
+members = ["statistics"]
+default-members = [".", "statistics"]
+
 [dependencies]
+usage-statistics = { path = "statistics" }
 ureq = { version = "2", default-features = false, features = ["native-tls", "json", "proxy-from-env"] }
 native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }

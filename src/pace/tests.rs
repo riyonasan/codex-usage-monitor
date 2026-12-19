@@ -27,6 +27,8 @@ fn usage(offset: i64, used: f64, reset: i64) -> UsageData {
         weekly: UsageSection::default(),
         retry_error: None,
         codex_account: None,
+        codex_plan: None,
+        codex_window_seconds: [None; 2],
     }
 }
 
