@@ -343,6 +343,7 @@ fn config(d: &Path) -> Config {
         dir: d.into(),
         home: d.into(),
         days: 0,
+        comparison_days: DEFAULT_COMPARISON_DAYS,
         app: "test",
         include_unknown: true,
     }
@@ -374,6 +375,49 @@ fn observation(n: i64) -> Observation {
             ],
         }),
     }
+}
+
+#[test]
+fn live_period_switch_reuses_latest_observation_without_import_or_poll() {
+    let (dir, path) = fixture();
+    let mut cfg = config(dir.path());
+    cfg.days = 35;
+    cfg.comparison_days = 7;
+    let mut c = Collector::start(cfg, || {}).unwrap();
+    let end = now();
+    for (age, used) in [(1, 10.), (0, 20.)] {
+        c.submit(Observation {
+            at: end - age * DAY,
+            live: Some(Live {
+                plan: Some("plus"),
+                account: Some([1; 32]),
+                windows: [
+                    None,
+                    Some(Window {
+                        seconds: Some(604800),
+                        used,
+                        reset: Some(end + DAY),
+                    }),
+                ],
+            }),
+        });
+    }
+    wait_for(&c, |p| p.phase == Phase::Ready && p.snapshot.end == end);
+    assert_eq!(c.progress().comparison_days, 7);
+    // An added log should wait for a real poll or the scheduled scan.
+    fs::write(&path, sample()).unwrap();
+    for days in [14, 28, 7] {
+        c.set_comparison_days(days);
+        wait_for(&c, |p| p.comparison_days == days && p.snapshot.end == end);
+        let p = c.progress();
+        assert_eq!((p.snapshot.pt, p.revision, p.missed), (10., 2, 0));
+    }
+    c.stop();
+    wait_for(&c, |p| p.phase == Phase::Stopped);
+    let s = db(dir.path());
+    assert_eq!(count(&s, "SELECT count(*) FROM ingestion_state"), 0);
+    assert_eq!(count(&s, "SELECT count(*) FROM quota_observations"), 2);
+    assert_eq!(count(&s, "SELECT count(*) FROM gaps"), 0);
 }
 
 #[test]
@@ -674,5 +718,8 @@ fn local_replay() {
         next.bytes,
         started.elapsed().as_millis()
     );
-    efficiency::tests::replay(&s.db, now());
+    let until = now();
+    for days in COMPARISON_DAYS {
+        efficiency::tests::replay(&s.db, until, days);
+    }
 }

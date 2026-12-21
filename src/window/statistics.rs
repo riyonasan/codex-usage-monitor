@@ -1,8 +1,8 @@
 //! Win32 collection controls. The UI never opens the database or a rollout.
 use super::*;
 use usage_statistics::{
-    Collector, Config, Coverage, Fault, Hold, Phase, Progress, Snapshot, DAYS, MIN_DATES,
-    MIN_SIMILAR, TARGET,
+    Collector, Config, Coverage, Fault, Hold, Phase, Progress, Snapshot, COMPARISON_DAYS,
+    DEFAULT_COMPARISON_DAYS, MIN_DATES, MIN_SIMILAR, TARGET,
 };
 
 mod display;
@@ -18,7 +18,8 @@ const PERIOD: u16 = 133;
 const DELETE: u16 = 137;
 const EXTERNAL: u16 = 140;
 const UNSYNCED: u16 = 141;
-pub(super) const LAST: u16 = UNSYNCED;
+const COMPARISON: u16 = 142;
+pub(super) const LAST: u16 = COMPARISON + COMPARISON_DAYS.len() as u16 - 1;
 const BACKFILL: [u32; 4] = [7, 35, 90, 0];
 const ERASE: [u32; 3] = [7, 28, 0];
 
@@ -29,8 +30,22 @@ pub(super) struct Options {
     pub show_efficiency: bool,
     pub coverage: Coverage,
     pub days: u32,
+    #[serde(deserialize_with = "read_comparison_days")]
+    pub comparison_days: u32,
     pub include_unknown: bool,
 }
+
+// Keep other settings (including consent) intact on a malformed new field.
+fn read_comparison_days<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(usage_statistics::comparison_days(
+        value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_default(),
+    ))
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -38,6 +53,7 @@ impl Default for Options {
             show_efficiency: false,
             coverage: Coverage::Unknown,
             days: 35,
+            comparison_days: DEFAULT_COMPARISON_DAYS,
             include_unknown: true,
         }
     }
@@ -59,6 +75,7 @@ fn config(o: Options) -> Option<Config> {
         dir: dirs::data_local_dir()?.join("CodexUsage"),
         home,
         days: o.days,
+        comparison_days: o.comparison_days,
         include_unknown: o.include_unknown,
         app: env!("CARGO_PKG_VERSION"),
     })
@@ -123,6 +140,18 @@ impl Statistics {
         }
     }
 
+    fn select_comparison(&mut self, days: u32) {
+        if self.options.comparison_days != days {
+            self.options.comparison_days = days;
+            self.progress.snapshot = Snapshot::default();
+            if let Some(c) = &self.collector {
+                c.set_comparison_days(days);
+                // A quick return to the original period can reuse its result.
+                self.progress = c.progress();
+            }
+        }
+    }
+
     fn stop(&mut self) {
         self.options.enabled = false;
         if let Some(c) = self.collector.as_mut() {
@@ -169,6 +198,18 @@ fn range(lang: LanguageId, days: u32) -> String {
     }
 }
 
+fn comparison_range(lang: LanguageId, days: u32) -> String {
+    lang.stats().period.replace("{n}", &days.to_string())
+}
+
+fn comparison_label(lang: LanguageId, days: u32) -> String {
+    format!(
+        "{}  {}",
+        lang.stats().comparison,
+        comparison_range(lang, days)
+    )
+}
+
 fn status(lang: LanguageId, p: &Progress) -> String {
     let label = match p.phase {
         Phase::Starting => lang.stats().starting,
@@ -209,7 +250,7 @@ fn show_status(hwnd: HWND) {
         )
     };
     let info = format!(
-        "{}\n{} {} · {} {}\n{} {}\n%LOCALAPPDATA%\\CodexUsage\\stats.sqlite3\n\n{}",
+        "{}\n{} {} · {} {}\n{} {}\n{}\n%LOCALAPPDATA%\\CodexUsage\\stats.sqlite3\n\n{}",
         status(lang, &p),
         lang.stats().errors,
         p.failed,
@@ -217,6 +258,7 @@ fn show_status(hwnd: HWND) {
         p.missed,
         lang.stats().import,
         range(lang, options.days),
+        comparison_label(lang, options.comparison_days),
         notice(lang)
     );
     show_info_message(hwnd, title(lang), &info);
@@ -240,10 +282,11 @@ pub(super) fn consent(hwnd: HWND, lang: LanguageId, options: Options) -> bool {
         hwnd,
         lang,
         &format!(
-            "{}\n\n{} {}\n%LOCALAPPDATA%\\CodexUsage\\stats.sqlite3\n\n{}",
+            "{}\n\n{} {}\n{}\n%LOCALAPPDATA%\\CodexUsage\\stats.sqlite3\n\n{}",
             notice(lang),
             lang.stats().import,
             range(lang, options.days),
+            comparison_label(lang, options.comparison_days),
             lang.stats().ask_start
         ),
     )
@@ -286,7 +329,7 @@ pub(super) fn command(hwnd: HWND, id: u16) {
         show_status(hwnd);
         return;
     }
-    if busy || (o.enabled && !matches!(id, FIRST | EXTERNAL | UNSYNCED)) {
+    if busy || (o.enabled && !matches!(id, FIRST | EXTERNAL | UNSYNCED | COMPARISON..=LAST)) {
         return;
     }
     if id == FIRST && !o.enabled && !consent(hwnd, lang, o) {
@@ -333,6 +376,8 @@ pub(super) fn command(hwnd: HWND, id: u16) {
                 c.set_coverage(stats.options.coverage, usage_statistics::now());
                 stats.progress.snapshot = Snapshot::default();
             }
+        } else if (COMPARISON..=LAST).contains(&id) {
+            stats.select_comparison(COMPARISON_DAYS[(id - COMPARISON) as usize]);
         } else if id == UNKNOWN {
             stats.options.include_unknown = !o.include_unknown;
         } else if (PERIOD..DELETE).contains(&id) {
@@ -370,6 +415,10 @@ pub(super) unsafe fn append(menu: HMENU, lang: LanguageId) {
             s.statistics.progress.clone(),
         )
     };
+    append_options(menu, lang, o, busy, &p);
+}
+
+unsafe fn append_options(menu: HMENU, lang: LanguageId, o: Options, busy: bool, p: &Progress) {
     let Ok(sub) = CreatePopupMenu() else { return };
     let item = |id: u16, text: &str, checked: bool, disabled: bool| {
         let w = native_interop::wide_str(text);
@@ -396,12 +445,40 @@ pub(super) unsafe fn append(menu: HMENU, lang: LanguageId) {
         INFO,
         &format!(
             "{} · {}…",
-            status(lang, &p),
+            status(lang, p),
             lang.stats().details.replace('&', "&&")
         ),
         false,
         false,
     );
+    if let Ok(periods) = CreatePopupMenu() {
+        for (i, &days) in COMPARISON_DAYS.iter().enumerate() {
+            let name = native_interop::wide_str(&comparison_range(lang, days));
+            let _ = AppendMenuW(
+                periods,
+                MENU_ITEM_FLAGS(0),
+                COMPARISON as usize + i,
+                PCWSTR(name.as_ptr()),
+            );
+        }
+        if let Some(selected) = COMPARISON_DAYS
+            .iter()
+            .position(|&days| days == o.comparison_days)
+        {
+            let _ = CheckMenuRadioItem(
+                periods,
+                COMPARISON.into(),
+                LAST.into(),
+                COMPARISON as u32 + selected as u32,
+                MF_BYCOMMAND.0,
+            );
+        }
+        let name = native_interop::wide_str(&comparison_label(lang, o.comparison_days));
+        let flags = if busy { MF_POPUP | MF_GRAYED } else { MF_POPUP };
+        if AppendMenuW(sub, flags, periods.0 as usize, PCWSTR(name.as_ptr())).is_err() {
+            let _ = DestroyMenu(periods);
+        }
+    }
     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
     item(
         EXTERNAL,
@@ -436,5 +513,51 @@ pub(super) unsafe fn append(menu: HMENU, lang: LanguageId) {
         );
     }
     let w = native_interop::wide_str(title(lang));
-    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
+    if AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr())).is_err() {
+        let _ = DestroyMenu(sub);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_comparison_menu_is_selectable_during_collection_in_every_language() {
+        for lang in LanguageId::ALL {
+            for days in COMPARISON_DAYS {
+                let options = Options {
+                    comparison_days: days,
+                    enabled: true,
+                    ..Options::default()
+                };
+                // Construct the actual native menu in memory without displaying it.
+                unsafe {
+                    let root = CreatePopupMenu().unwrap();
+                    append_options(root, lang, options, false, &Progress::default());
+                    let stats = GetSubMenu(root, 0);
+                    let periods = GetSubMenu(stats, 2);
+                    assert_eq!(GetMenuItemCount(periods), 3);
+                    assert_eq!(GetMenuState(stats, 2, MF_BYPOSITION) & MF_GRAYED.0, 0);
+                    let mut buf = [0u16; 256];
+                    let len = GetMenuStringW(stats, 2, Some(&mut buf), MF_BYPOSITION);
+                    let label = String::from_utf16(&buf[..len as usize]).unwrap();
+                    assert!(label.contains(&days.to_string()) && !label.contains("{n}"));
+                    assert!(!lang.stats().comparison.is_empty());
+                    for (i, choice) in COMPARISON_DAYS.into_iter().enumerate() {
+                        let id = GetMenuItemID(periods, i as i32);
+                        assert_eq!(id, u32::from(COMPARISON) + i as u32);
+                        let state = GetMenuState(periods, id, MF_BYCOMMAND);
+                        assert_eq!(state & MF_GRAYED.0, 0);
+                        assert_eq!(state & MF_CHECKED.0 != 0, days == choice);
+                    }
+                    let import = GetMenuState(stats, u32::from(PERIOD + 1), MF_BYCOMMAND);
+                    assert_ne!(import, u32::MAX);
+                    assert_ne!(import & MF_GRAYED.0, 0);
+                    assert_ne!(import & MF_CHECKED.0, 0);
+                    DestroyMenu(root).unwrap();
+                }
+            }
+        }
+    }
 }

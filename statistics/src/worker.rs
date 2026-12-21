@@ -9,7 +9,7 @@ use super::{
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
         Arc, Mutex,
     },
@@ -22,6 +22,7 @@ pub struct Config {
     pub dir: PathBuf,
     pub home: PathBuf,
     pub days: u32,
+    pub comparison_days: u32,
     pub app: &'static str,
     pub include_unknown: bool,
 }
@@ -82,6 +83,7 @@ pub struct Progress {
     /// Last committed UI input. A queued older result must never replace a
     /// newer account, reset, failure, or coverage declaration.
     pub revision: u64,
+    pub comparison_days: u32,
     pub phase: Phase,
     pub fault: Option<Fault>,
     pub done: usize,
@@ -112,6 +114,7 @@ impl Loss {
 
 struct Shared {
     cancelled: AtomicBool,
+    comparison_days: AtomicU32,
     progress: Mutex<Progress>,
     loss: Mutex<Loss>,
     notify: Box<dyn Fn() + Send + Sync>,
@@ -150,6 +153,8 @@ impl Message {
 pub struct Collector {
     shared: Arc<Shared>,
     sender: Option<SyncSender<Message>>,
+    // A coalesced wake never occupies a slot in the observation queue.
+    wake: SyncSender<()>,
     revision: u64,
     active: Option<(Coverage, i64)>,
 }
@@ -174,8 +179,10 @@ impl Collector {
         erase: Option<(i64, i64)>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
+        let comparison_days = crate::comparison_days(config.comparison_days);
         let shared = Arc::new(Shared {
             cancelled: AtomicBool::new(false),
+            comparison_days: AtomicU32::new(comparison_days),
             progress: Mutex::new(Progress {
                 phase: if erase.is_some() {
                     Phase::Erasing
@@ -188,6 +195,7 @@ impl Collector {
             notify: Box::new(notify),
         });
         let (sender, receiver) = mpsc::sync_channel(CAPACITY);
+        let (wake, signal) = mpsc::sync_channel(1);
         let worker = Arc::clone(&shared);
         thread::Builder::new()
             .name("usage-statistics".into())
@@ -206,7 +214,7 @@ impl Collector {
                     });
                     return;
                 }
-                run(&config, &worker, receiver);
+                run(&config, &worker, receiver, signal);
                 worker.publish(&Progress {
                     phase: Phase::Stopped,
                     ..Progress::default()
@@ -216,6 +224,7 @@ impl Collector {
         Ok(Self {
             shared,
             sender: erase.is_none().then_some(sender),
+            wake,
             revision: 0,
             active: None,
         })
@@ -232,6 +241,15 @@ impl Collector {
             if let Err(TrySendError::Full(_)) = sender.try_send(m) {
                 m.missed(&mut self.shared.loss.lock().unwrap_or_else(|e| e.into_inner()));
             }
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    // Coalesce changes, even during an import or a burst of observations.
+    pub fn set_comparison_days(&self, days: u32) {
+        let days = crate::comparison_days(days);
+        if self.shared.comparison_days.swap(days, Ordering::AcqRel) != days {
+            let _ = self.wake.try_send(());
         }
     }
 
@@ -263,7 +281,9 @@ impl Collector {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if p.revision != self.revision {
+        if p.revision != self.revision
+            || p.comparison_days != self.shared.comparison_days.load(Ordering::Acquire)
+        {
             p.snapshot = Snapshot::default();
         }
         if self.shared.cancelled.load(Ordering::Acquire) && p.phase != Phase::Stopped {
@@ -276,6 +296,7 @@ impl Collector {
         self.set_coverage(Coverage::Unknown, now());
         self.shared.cancelled.store(true, Ordering::Release);
         self.sender.take();
+        let _ = self.wake.try_send(());
     }
 }
 
@@ -354,6 +375,7 @@ fn refresh(
     calculator: &mut Calculator,
     last: Option<Observation>,
     config: &Config,
+    days: u32,
 ) -> Result<Snapshot> {
     let Some(Observation {
         at,
@@ -382,6 +404,7 @@ fn refresh(
         plan,
         at,
         config.include_unknown,
+        days,
     )?;
     let fresh = result.at(now());
     if fresh.hold == Hold::Stale {
@@ -392,7 +415,7 @@ fn refresh(
 
 // The poller only calls try_send. Never hold a cross-thread lock during
 // discovery, decompression, SQLite I/O, retry backoff or callbacks.
-fn run(config: &Config, shared: &Shared, receiver: Receiver<Message>) {
+fn run(config: &Config, shared: &Shared, receiver: Receiver<Message>, signal: Receiver<()>) {
     let mut progress = Progress::default();
     let mut database = None;
     let mut calculator = Calculator::default();
@@ -408,11 +431,7 @@ fn run(config: &Config, shared: &Shared, receiver: Receiver<Message>) {
             && batch.is_empty()
             && !shared.cancelled.load(Ordering::Acquire)
         {
-            match receiver.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                Ok(observation) => batch.push(observation),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
+            let _ = signal.recv_timeout(next.saturating_duration_since(Instant::now()));
         }
         let stopping = shared.cancelled.load(Ordering::Acquire);
         batch.extend(receiver.try_iter().take(CAPACITY - batch.len()));
@@ -429,6 +448,9 @@ fn run(config: &Config, shared: &Shared, receiver: Receiver<Message>) {
             return;
         }
         let result = (|| -> Result<()> {
+            if !stopping && database.is_none() && batch.is_empty() && Instant::now() < next {
+                return Ok(());
+            }
             if database.is_none() {
                 database = Some(Store::open(&config.dir, config.app)?);
             }
@@ -448,6 +470,17 @@ fn run(config: &Config, shared: &Shared, receiver: Receiver<Message>) {
                 next = Instant::now();
             }
             if stopping || shared.cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let days = shared.comparison_days.load(Ordering::Acquire);
+            // A preference change alone can reuse the last accepted endpoint.
+            // Do not restart discovery, shorten retry backoff or create usage.
+            if scan.is_none() && Instant::now() < next {
+                if progress.phase == Phase::Ready && progress.comparison_days != days {
+                    progress.comparison_days = days;
+                    progress.snapshot = refresh(db, &mut calculator, last, config, days)?;
+                    shared.publish(&progress);
+                }
                 return Ok(());
             }
             if scan.is_none() {
@@ -494,7 +527,8 @@ fn run(config: &Config, shared: &Shared, receiver: Receiver<Message>) {
                     db.db.execute("DELETE FROM intervals", [])?;
                 } else {
                     progress.phase = Phase::Ready;
-                    progress.snapshot = refresh(db, &mut calculator, last, config)?;
+                    progress.comparison_days = days;
+                    progress.snapshot = refresh(db, &mut calculator, last, config, days)?;
                 }
                 scan = None;
             }
@@ -545,15 +579,18 @@ mod tests {
 
     #[test]
     fn queued_result_cannot_restore_a_previous_account_after_a_failure_or_change() {
-        let (sender, _receiver) = mpsc::sync_channel(CAPACITY);
+        let (sender, receiver) = mpsc::sync_channel(CAPACITY);
+        let (wake, signal) = mpsc::sync_channel(1);
         let mut c = Collector {
             shared: Arc::new(Shared {
                 cancelled: AtomicBool::new(false),
+                comparison_days: AtomicU32::new(crate::DEFAULT_COMPARISON_DAYS),
                 progress: Mutex::new(Progress::default()),
                 loss: Mutex::new(Loss::default()),
                 notify: Box::new(|| {}),
             }),
             sender: Some(sender),
+            wake,
             revision: 0,
             active: None,
         };
@@ -572,10 +609,38 @@ mod tests {
         let mut result = Progress {
             phase: Phase::Ready,
             snapshot: old,
+            comparison_days: crate::DEFAULT_COMPARISON_DAYS,
             ..Default::default()
         };
         c.shared.publish(&result);
         assert!(c.progress().snapshot.adjusted.is_some());
+        // A late result for the old period cannot overwrite the new choice.
+        c.set_comparison_days(7);
+        c.shared.publish(&result);
+        assert!(c.progress().snapshot.adjusted.is_none());
+        c.set_comparison_days(crate::DEFAULT_COMPARISON_DAYS);
+        assert!(c.progress().snapshot.adjusted.is_some());
+
+        // Even a burst of changes leaves the full poll queue available.
+        for at in 1..CAPACITY {
+            c.submit(Observation {
+                at: at as i64,
+                live: None,
+            });
+        }
+        for _ in 0..CAPACITY {
+            c.set_comparison_days(7);
+            c.set_comparison_days(14);
+        }
+        c.submit(Observation {
+            at: CAPACITY as i64,
+            live: None,
+        });
+        assert_eq!(signal.try_iter().count(), 1);
+        assert_eq!(receiver.try_iter().count(), CAPACITY);
+        assert_eq!(c.shared.loss.lock().unwrap().count, 0);
+        result.comparison_days = 14;
+        result.revision = c.revision;
         for live in [
             None,
             Some(Live {

@@ -215,7 +215,7 @@ fn describe(stats: &Statistics, lang: LanguageId, now: i64) -> String {
             local_time(snap.start),
             local_time(snap.end)
         ));
-        let span = t.period.replace("{n}", &DAYS.to_string());
+        let span = comparison_range(lang, stats.options.comparison_days);
         lines.push(format!("{span}   ·   {} {}", t.references, snap.references));
         if matches!(
             snap.hold,
@@ -405,6 +405,39 @@ mod tests {
         };
         let pending = describe(&stats, LanguageId::Japanese, at);
         assert!(pending.contains("5 / 10 pt") && pending.contains("補正燃費 B   —"));
+    }
+
+    #[test]
+    fn comparison_period_is_independent_of_backfill_and_survives_restart() {
+        let old = r#"{"enabled":true,"days":35,"show_efficiency":true}"#;
+        let mut stats = Statistics::new(serde_json::from_str(old).unwrap());
+        assert_eq!(stats.options.comparison_days, 28);
+        for days in [7, 14, 28] {
+            stats.progress.snapshot.end = 123;
+            stats.select_comparison(days);
+            assert_eq!(stats.progress.snapshot.end, 0);
+            let saved = serde_json::to_value(stats.options).unwrap();
+            assert_eq!(saved["comparison_days"], days);
+            let reloaded: Options = serde_json::from_value(saved).unwrap();
+            assert_eq!(reloaded.days, 35);
+            assert_eq!(reloaded.comparison_days, days);
+            assert!(reloaded.enabled && reloaded.show_efficiency);
+            let mut stats = Statistics::new(reloaded);
+            stats.progress.phase = Phase::Ready;
+            stats.progress.snapshot = Snapshot {
+                end: 1000,
+                expires: 2000,
+                ..Snapshot::default()
+            };
+            let text = describe(&stats, LanguageId::Japanese, 1010);
+            assert!(text.contains(&format!("直前{days}日間")));
+        }
+        for invalid in ["0", "35", "-1", "null", "\"7\""] {
+            let input = format!(r#"{{"enabled":true,"days":90,"comparison_days":{invalid}}}"#);
+            let options: Options = serde_json::from_str(&input).unwrap();
+            assert_eq!((options.days, options.comparison_days), (90, 28));
+            assert!(options.enabled);
+        }
     }
 
     #[test]

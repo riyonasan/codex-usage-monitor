@@ -14,9 +14,19 @@ pub const INPUT_RATIO: (f64, f64) = (0.67, 1.50);
 pub const STALE_MS: i64 = 2 * 60 * 60 * 1000;
 pub const TARGET: f64 = 10.0;
 pub const MIN_A: f64 = 5.0;
-pub const DAYS: i64 = 28;
+pub const COMPARISON_DAYS: [u32; 3] = [7, 14, 28];
+const MAX_COMPARISON_DAYS: u32 = COMPARISON_DAYS[COMPARISON_DAYS.len() - 1];
+pub const DEFAULT_COMPARISON_DAYS: u32 = MAX_COMPARISON_DAYS;
 const MAX_SPAN: i64 = 7 * DAY;
 const JITTER: i64 = 120_000;
+
+pub fn comparison_days(value: u32) -> u32 {
+    if COMPARISON_DAYS.contains(&value) {
+        value
+    } else {
+        DEFAULT_COMPARISON_DAYS
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -116,7 +126,7 @@ type GapSpan = (i64, i64, Gap);
 // Generate each endpoint at most once. The regular partition is fixed before
 // examining output. Additional candidates may move a rejected historical end
 // back one observed level. The caller never accepts overlapping references.
-fn candidates(data: &[Point], gaps: &[GapSpan]) -> Vec<Period> {
+fn candidates(data: &[Point], gaps: &[GapSpan], days: u32) -> Vec<Period> {
     let mut periods = Vec::new();
     let mut earliest = 0;
     for (boundary, group) in epochs(data).into_iter().rev() {
@@ -139,7 +149,9 @@ fn candidates(data: &[Point], gaps: &[GapSpan]) -> Vec<Period> {
                 break;
             }
             if current {
-                earliest = start.at - DAYS * DAY;
+                // A and the current 10pt interval do not depend on the baseline.
+                // Apply this cutoff to both regular and shifted references.
+                earliest = start.at - i64::from(days) * DAY;
             }
             let regular = end_ix == next_regular;
             if regular {
@@ -188,9 +200,12 @@ impl Timeline {
         plan: &str,
         as_of: i64,
         after: Option<i64>,
+        days: u32,
     ) -> Result<Vec<Period>> {
         let minutes = WEEK;
-        let since = as_of - (DAYS + 7) * DAY;
+        // Keep enough quota points for the longest selectable baseline plus
+        // the current interval. Widening the baseline can reuse this timeline.
+        let since = as_of - i64::from(MAX_COMPARISON_DAYS) * DAY - MAX_SPAN;
         let mut from = after.map_or(since, |t| since.max(t.saturating_add(1)));
         let mut cutoff = since;
         // A change can be observed even if that plan exposes only a short
@@ -274,7 +289,7 @@ impl Timeline {
         })? {
             gaps.push(row?);
         }
-        Ok(candidates(data, &gaps))
+        Ok(candidates(data, &gaps, days))
     }
 }
 
@@ -286,6 +301,7 @@ fn partition(data: &[Point], gaps: &[(i64, i64)]) -> Vec<Period> {
             .iter()
             .map(|&(a, b)| (a, b, Gap::Missing))
             .collect::<Vec<_>>(),
+        DEFAULT_COMPARISON_DAYS,
     )
     .into_iter()
     .filter(|p| p.regular)
