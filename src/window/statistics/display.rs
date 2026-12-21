@@ -226,6 +226,41 @@ fn describe(stats: &Statistics, lang: LanguageId, now: i64) -> String {
                 t.matches, snap.matched, t.dates, snap.dates
             ));
         }
+        if matches!(snap.hold, Hold::FewMatches | Hold::FewDays) {
+            let [last, minimum, mix, major, inputs, quality] = t.diagnostics;
+            if let Some((end, rate, provisional)) = snap.last_match {
+                let mark = if provisional { "≈" } else { "" };
+                lines.push(format!(
+                    "{last} B   {mark}{}  ({}–{})   {}",
+                    number(rate.value),
+                    number(rate.low),
+                    number(rate.high),
+                    local_time(end)
+                ));
+            }
+            if snap.hold == Hold::FewMatches {
+                let rejects = [
+                    (mix, snap.rejected_mix),
+                    (major, snap.rejected_major),
+                    (inputs, snap.rejected_inputs),
+                    (quality, snap.rejected_quality),
+                ];
+                if let Some(&(cause, count)) = rejects
+                    .iter()
+                    .filter(|(_, n)| *n > 0)
+                    .max_by_key(|(_, n)| *n)
+                {
+                    lines.push(format!("{cause}  × {count}"));
+                }
+                if let Some(distance) = snap.min_mix {
+                    lines.push(format!(
+                        "{minimum}  {:.2}%   (≤ {:.0}%)",
+                        100. * distance,
+                        100. * usage_statistics::MIX_LIMIT
+                    ));
+                }
+            }
+        }
         if let Some(a) = snap.measured {
             let mut bounds = format!(
                 "{}    A {}–{} tok/pt",
@@ -407,6 +442,43 @@ mod tests {
         assert!(pending.contains("5 / 10 pt") && pending.contains("補正燃費 B   —"));
     }
 
+    #[test]
+    fn previous_rate_is_only_a_dated_hover_note() {
+        let mut stats = Statistics::new(Options {
+            enabled: true,
+            ..Options::default()
+        });
+        stats.progress.phase = Phase::Ready;
+        stats.progress.snapshot = Snapshot {
+            end: 1767229200000,
+            expires: 1767236400000,
+            hold: Hold::FewMatches,
+            last_match: Some((
+                1767225600000,
+                Rate {
+                    value: 75.,
+                    low: 61.,
+                    high: 91.,
+                },
+                true,
+            )),
+            min_mix: Some(0.197),
+            rejected_mix: 82,
+            ..Snapshot::default()
+        };
+        let text = describe(&stats, LanguageId::Japanese, 1767229200000);
+        for part in [
+            "前回成立 B   ≈75",
+            "61–91",
+            "モデル・推論構成  × 82",
+            "19.70%",
+            "15%",
+            "B   —",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(!describe(&stats, LanguageId::Japanese, 1767236400000).contains("前回成立"));
+    }
     #[test]
     fn comparison_period_is_independent_of_backfill_and_survives_restart() {
         let old = r#"{"enabled":true,"days":35,"show_efficiency":true}"#;

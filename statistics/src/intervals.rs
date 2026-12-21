@@ -3,7 +3,7 @@
 use super::{ingest::Id, Result, DAY};
 use rusqlite::{params, Connection};
 
-pub const RULE: i64 = 3;
+pub const RULE: i64 = 4;
 pub const WEEK: i64 = 10080;
 pub const MIN_SIMILAR: usize = 3;
 pub const MIN_DATES: usize = 2;
@@ -62,6 +62,7 @@ pub struct Period {
     pub gap: Option<Gap>,
     pub regular: bool,
     pub boundary: Boundary,
+    pub epoch_start: i64,
 }
 
 impl Period {
@@ -218,6 +219,7 @@ fn candidates(data: &[Point], gaps: &[GapSpan], days: u32) -> Vec<Period> {
                 regular,
                 gap,
                 boundary,
+                epoch_start: group[0].at,
             });
             if current {
                 if start_ix == 0 {
