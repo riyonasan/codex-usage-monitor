@@ -4,7 +4,7 @@ pub mod ingest;
 pub use efficiency::{elapsed_times, Hold, Rate, Snapshot};
 pub use intervals::{
     comparison_days, COMPARISON_DAYS, DEFAULT_COMPARISON_DAYS, MIN_A, MIN_DATES, MIN_SIMILAR,
-    TARGET,
+    MIX_LIMIT, TARGET,
 };
 mod intervals;
 mod scan;

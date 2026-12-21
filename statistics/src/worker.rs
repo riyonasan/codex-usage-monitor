@@ -388,10 +388,12 @@ fn refresh(
         ..
     }) = last
     else {
+        *calculator = Calculator::default();
         store.db.execute("DELETE FROM intervals", [])?;
         return Ok(Snapshot::default());
     };
     if !window.valid_weekly(at) {
+        *calculator = Calculator::default();
         store.db.execute("DELETE FROM intervals", [])?;
         return Ok(Snapshot {
             hold: Hold::Gap,
@@ -408,6 +410,7 @@ fn refresh(
     )?;
     let fresh = result.at(now());
     if fresh.hold == Hold::Stale {
+        *calculator = Calculator::default();
         store.db.execute("DELETE FROM intervals", [])?;
     }
     Ok(fresh)
@@ -522,6 +525,7 @@ fn run(config: &Config, shared: &Shared, receiver: Receiver<Message>, signal: Re
             }
             if done {
                 if active.failed > 0 {
+                    calculator = Calculator::default();
                     progress.phase = Phase::Incomplete;
                     progress.snapshot = Snapshot::default();
                     db.db.execute("DELETE FROM intervals", [])?;

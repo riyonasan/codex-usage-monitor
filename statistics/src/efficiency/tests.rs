@@ -416,7 +416,7 @@ fn shifted_matches_remain_disjoint_and_two_dates_are_required() {
 }
 
 #[test]
-fn shifted_matches_cannot_displace_a_fixed_match() {
+fn retry_can_replace_blocking_fixed_match() {
     let d = tempdir().unwrap();
     let mut s = Store::open(d.path(), "test").unwrap();
     let at = |i: i64| DAY + i * DAY / 3;
@@ -434,8 +434,8 @@ fn shifted_matches_cannot_displace_a_fixed_match() {
     let snap = Calculator::default()
         .calculate(&mut s.db, ACCOUNT, "plus", at(16), true, DAYS)
         .unwrap();
-    assert_eq!(snap.matched, 2);
-    assert_eq!(snap.hold, Hold::FewMatches);
+    assert_eq!(snap.matched, 3);
+    assert_eq!(snap.hold, Hold::Ready);
     let fixed: bool =
         s.db.query_row(
             "SELECT similar FROM intervals WHERE end_ms=?1",
@@ -443,7 +443,7 @@ fn shifted_matches_cannot_displace_a_fixed_match() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(fixed);
+    assert!(!fixed);
 }
 
 #[test]
@@ -678,4 +678,56 @@ pub(crate) fn replay(db: &Connection, until: i64, days: u32) {
     println!("consecutive 1pt pairs {} absolute change p50 {:?} p95 {:?}; median B rounding span {:?}; compute ms p50 {:?} p95 {:?}; latest {:.1}pt A {} B {:?} matches {}",
         changes.len(),percentile(&mut changes,0.5),percentile(&mut changes,0.95),percentile(&mut widths,0.5),
         percentile(&mut times,0.5),percentile(&mut times,0.95),latest.pt,latest.measured.is_some(),latest.hold,latest.matched);
+}
+
+#[test]
+fn last_success_is_scoped_and_does_not_override_hold() {
+    let (_dir, mut store) = example();
+    let mut calc = Calculator::default();
+    let old = calc
+        .calculate(&mut store.db, ACCOUNT, "plus", END, true, DAYS)
+        .unwrap();
+    point(&mut store.db, END + 1000, 60.);
+    output(&mut store.db, END + 1000, 90, Some("different"), 1000);
+    let new = calc
+        .calculate(&mut store.db, ACCOUNT, "plus", END + 1000, true, DAYS)
+        .unwrap();
+    assert_eq!(new.hold, Hold::FewMatches);
+    assert!(new.adjusted.is_none());
+    assert_eq!(new.min_mix, Some(1.));
+    assert_eq!(new.rejected_mix, 5);
+    assert_eq!(new.last_match, Some((END, old.adjusted.unwrap(), false)));
+    let switched = calc
+        .calculate(&mut store.db, ACCOUNT, "plus", END + 1000, true, 7)
+        .unwrap();
+    assert!(switched.last_match.is_none());
+}
+
+#[test]
+fn late_data_and_recovery_invalidate_previous_success() {
+    for case in 0..3 {
+        let (_dir, mut store) = example();
+        let mut calc = Calculator::default();
+        assert!(calc
+            .calculate(&mut store.db, ACCOUNT, "plus", END, true, DAYS)
+            .unwrap()
+            .adjusted
+            .is_some());
+        match case {
+            0 => output(&mut store.db, END - 10, 98, Some("gpt-5.2"), 1000),
+            1 => {
+                let tx = store.db.transaction().unwrap();
+                store::gap(&tx, END - 10, END - 10, ACCOUNT, "Conflict", 1).unwrap();
+                tx.commit().unwrap();
+            }
+            _ => point(&mut store.db, END + 500, 40.),
+        }
+        point(&mut store.db, END + 1000, if case == 2 { 50. } else { 60. });
+        output(&mut store.db, END + 1000, 99, Some("different"), 1000);
+        let new = calc
+            .calculate(&mut store.db, ACCOUNT, "plus", END + 1000, true, DAYS)
+            .unwrap();
+        assert_eq!(new.hold, Hold::FewMatches);
+        assert!(new.last_match.is_none());
+    }
 }

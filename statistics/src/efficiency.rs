@@ -55,6 +55,12 @@ pub struct Snapshot {
     pub unclassified: bool,
     pub sparse: bool,
     pub shifted: bool,
+    pub last_match: Option<(i64, Rate, bool)>,
+    pub min_mix: Option<f64>,
+    pub rejected_mix: usize,
+    pub rejected_major: usize,
+    pub rejected_inputs: usize,
+    pub rejected_quality: usize,
 }
 
 impl Snapshot {
@@ -192,26 +198,39 @@ impl Usage {
         Hold::Ready
     }
 
+    #[cfg(test)]
     fn comparable(&self, other: &Self) -> bool {
+        self.matches(other, &mut Snapshot::default())
+    }
+
+    fn matches(&self, other: &Self, diagnostics: &mut Snapshot) -> bool {
         let current = self.output as f64;
         let past = other.output as f64;
         if current <= 0. || past <= 0. {
             return false;
         }
         let mut overlap = 0.;
+        let mut missing = false;
         for (group, output) in &self.mix {
             let share = *output as f64 / current;
             let other_share = other.mix.get(group).copied().unwrap_or_default() as f64 / past;
             if share >= MAJOR && other_share == 0. {
-                return false;
+                missing = true;
             }
             overlap += share.min(other_share);
         }
         // For distributions summing to 1, half L1 = 1 - sum of minima.
-        if 1. - overlap > MIX_LIMIT + 1e-12 {
+        let distance = (1. - overlap).max(0.);
+        diagnostics.min_mix = Some(diagnostics.min_mix.unwrap_or(distance).min(distance));
+        if distance > MIX_LIMIT + 1e-12 {
+            diagnostics.rejected_mix += 1;
             return false;
         }
-        [(self.fresh, other.fresh), (self.cached, other.cached)]
+        if missing {
+            diagnostics.rejected_major += 1;
+            return false;
+        }
+        let pass = [(self.fresh, other.fresh), (self.cached, other.cached)]
             .into_iter()
             .all(|(a, b)| {
                 if a == 0 || b == 0 {
@@ -219,7 +238,11 @@ impl Usage {
                 }
                 let ratio = (b as f64 / past) / (a as f64 / current);
                 ratio >= INPUT_RATIO.0 - 1e-12 && ratio <= INPUT_RATIO.1 + 1e-12
-            })
+            });
+        if !pass {
+            diagnostics.rejected_inputs += 1;
+        }
+        pass
     }
 }
 
@@ -305,10 +328,11 @@ fn compare(samples: &[Sample], include_unknown: bool, allow_shift: bool) -> (Sna
         if past.range.regular && past.measured() {
             normal.push(past);
         }
-        if current.quality != Hold::Ready
-            || past.quality != Hold::Ready
-            || !current.usage.comparable(&past.usage)
-        {
+        if past.quality != Hold::Ready {
+            out.rejected_quality += 1;
+            continue;
+        }
+        if current.quality != Hold::Ready || !current.usage.matches(&past.usage, &mut out) {
             continue;
         }
         if past.range.regular {
@@ -316,7 +340,7 @@ fn compare(samples: &[Sample], include_unknown: bool, allow_shift: bool) -> (Sna
         }
         eligible.push(past);
     }
-    // Keep every accepted fixed interval. Only search gaps not already
+    // First keep every accepted fixed interval. Only search gaps not already
     // occupied by a match, newest first, never by the resulting index.
     let mut reference = fixed;
     if allow_shift && !reference.enough() {
@@ -337,6 +361,39 @@ fn compare(samples: &[Sample], include_unknown: bool, allow_shift: bool) -> (Sna
         if extra.ends.len() > reference.ends.len() {
             out.shifted = true;
             reference = extra;
+        }
+    }
+    // A fixed interval can block two adjacent matches. Earliest finishes
+    // leave maximal room for a final match, and the latest compatible
+    // finish maximizes date coverage. Never rank by the resulting rate.
+    if allow_shift && !reference.enough() && eligible.len() >= MIN_SIMILAR {
+        let mut packed: Vec<&Sample> = Vec::new();
+        for &candidate in eligible.iter().rev() {
+            if packed
+                .last()
+                .is_none_or(|prev| prev.range.end.at <= candidate.range.start.at)
+            {
+                packed.push(candidate);
+            }
+        }
+        if packed.len() >= MIN_SIMILAR {
+            if packed.first().unwrap().range.end.at.div_euclid(DAY)
+                == packed.last().unwrap().range.end.at.div_euclid(DAY)
+            {
+                let cutoff = packed[MIN_SIMILAR - 2].range.end.at;
+                if let Some(&last) = eligible.iter().find(|s| s.range.start.at >= cutoff) {
+                    packed.retain(|s| s.range.end.at <= last.range.start.at);
+                    packed.push(last);
+                }
+            }
+            let mut retry = Reference::default();
+            for s in packed.into_iter().rev() {
+                retry.push(s);
+            }
+            if retry.enough() {
+                reference = retry;
+                out.shifted = true;
+            }
         }
     }
     out.references = normal.ends.len();
@@ -379,12 +436,17 @@ fn compare(samples: &[Sample], include_unknown: bool, allow_shift: bool) -> (Sna
 #[derive(Default)]
 pub(crate) struct Calculator {
     previous: Option<(Id, String, bool, i64)>,
+    last_match: Option<(i64, Rate, bool, i64, u32)>,
     timeline: Timeline,
     slices: BTreeMap<(i64, i64), Usage>,
 }
 
 const WATCH: &str = "
 CREATE TEMP TABLE IF NOT EXISTS watermark(at_ms INTEGER PRIMARY KEY);
+CREATE TEMP TRIGGER IF NOT EXISTS late_gap AFTER INSERT ON gaps
+BEGIN DELETE FROM watermark WHERE at_ms>=NEW.start_ms; END;
+CREATE TEMP TRIGGER IF NOT EXISTS late_exclusion AFTER INSERT ON exclusions
+BEGIN DELETE FROM watermark WHERE at_ms>=NEW.start_ms; END;
 CREATE TEMP TRIGGER IF NOT EXISTS late_response AFTER INSERT ON usage_events
 BEGIN DELETE FROM watermark WHERE at_ms>=NEW.at_ms; END;
 CREATE TEMP TRIGGER IF NOT EXISTS correction AFTER UPDATE ON usage_events
@@ -418,6 +480,7 @@ impl Calculator {
                 .then_some(at)
         });
         if after.is_none() {
+            self.last_match = None;
             self.timeline = Timeline::default();
             self.slices.clear();
         }
@@ -471,6 +534,7 @@ impl Calculator {
         days: u32,
     ) -> Result<Snapshot> {
         if account == UNKNOWN_ACCOUNT {
+            self.last_match = None;
             return Ok(Snapshot::default());
         }
         let samples = self.samples(db, account, plan, as_of, include_unknown, days)?;
@@ -478,13 +542,14 @@ impl Calculator {
             .first()
             .is_some_and(|s| s.range.current && s.range.end.at == as_of)
         {
+            self.last_match = None;
             db.execute("DELETE FROM intervals", [])?;
             return Ok(Snapshot {
                 hold: Hold::Gap,
                 ..Snapshot::default()
             });
         }
-        let (out, reference) = compare(&samples, include_unknown, true);
+        let (mut out, reference) = compare(&samples, include_unknown, true);
         let tx = db.transaction()?;
         store::invalidate(&tx)?;
         for s in &samples {
@@ -501,6 +566,23 @@ impl Calculator {
                     s.sparse(),r.current,r.regular && s.measured(),similar,format!("{reason:?}"),RULE,include_unknown,format!("{:?}",r.boundary)])?;
         }
         tx.commit()?;
+        let reset = samples[0].range.end.reset;
+        self.last_match = self.last_match.filter(|&(end, _, _, old, d)| {
+            days == d
+                && old.abs_diff(reset) <= 120000
+                && samples[0].range.epoch_start <= end
+                && end < as_of
+                && as_of < old
+        });
+        if let Some(value) = out.adjusted {
+            self.last_match = Some((out.end, value, out.provisional, reset, days));
+        } else if matches!(out.hold, Hold::FewMatches | Hold::FewDays) {
+            out.last_match = self
+                .last_match
+                .map(|(end, value, flag, _, _)| (end, value, flag));
+        } else {
+            self.last_match = None;
+        }
         Ok(out)
     }
 }
