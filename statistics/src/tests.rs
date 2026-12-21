@@ -421,6 +421,76 @@ fn live_period_switch_reuses_latest_observation_without_import_or_poll() {
 }
 
 #[test]
+fn a_short_only_poll_breaks_live_confirmation_but_does_not_invalidate_the_interval() {
+    for partial in [true, false] {
+        let dir = tempdir().unwrap();
+        let end = now();
+        let reset = end + DAY;
+        let log = end - 45_000;
+        {
+            let mut s = db(dir.path());
+            let tx = s.db.transaction().unwrap();
+            store::quota(
+                &tx,
+                &ingest::Quota {
+                    account: s.keys.account(&[1; 32]),
+                    at: log,
+                    plan: Some("plus"),
+                    minutes: 10080,
+                    used: 29.,
+                    reset: Some(reset),
+                },
+                "log",
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let mut c = Collector::start(config(dir.path()), || {}).unwrap();
+        for (at, used) in [
+            (end - DAY, 30.),
+            (end - 90_000, 32.),
+            (end - 60_000, 32.),
+            (end - 10_000, 32.),
+            (end, 40.),
+        ] {
+            let session = Some(Window {
+                seconds: Some(18000),
+                used: 50.,
+                reset: Some(at + 60000),
+            });
+            let weekly = if partial && at == end - 60_000 {
+                None
+            } else {
+                Some(Window {
+                    seconds: Some(604800),
+                    used,
+                    reset: Some(reset),
+                })
+            };
+            c.submit(Observation {
+                at,
+                live: Some(Live {
+                    account: Some([1; 32]),
+                    plan: Some("plus"),
+                    windows: [session, weekly],
+                }),
+            });
+        }
+        wait_for(&c, |p| p.phase == Phase::Ready && p.snapshot.end == end);
+        let result = c.progress().snapshot;
+        let expected = if partial {
+            (log, 11.)
+        } else {
+            (end - DAY, 10.)
+        };
+        assert_eq!((result.start, result.pt), expected);
+        assert_eq!(result.hold, Hold::Unobserved);
+        c.stop();
+        wait_for(&c, |p| p.phase == Phase::Stopped);
+    }
+}
+
+#[test]
 fn short_coverage_declarations_between_polls_are_recorded_and_survive_stop() {
     let d = tempdir().unwrap();
     let mut c = Collector::start(config(d.path()), || {}).unwrap();

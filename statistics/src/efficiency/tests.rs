@@ -155,6 +155,48 @@ fn switching_lookback_rebuilds_both_baselines_at_the_same_endpoint() {
 }
 
 #[test]
+fn late_live_confirmation_rebuilds_the_interval_without_removing_raw_data() {
+    let dir = tempdir().unwrap();
+    let mut s = Store::open(dir.path(), "test").unwrap();
+    let noon = 2 * DAY;
+    for (at, used) in [
+        (DAY, 30.),
+        (noon, 32.),
+        (noon + 1000, 29.),
+        (noon + 2000, 32.),
+        (END, 40.),
+    ] {
+        point(&mut s.db, at, used);
+    }
+    s.db.execute(
+        "UPDATE quota_observations SET source='log' WHERE at_ms>?1 AND at_ms<?2",
+        [noon, END],
+    )
+    .unwrap();
+    output(&mut s.db, noon, 1, Some("gpt-5.2"), 20000);
+    output(&mut s.db, END, 2, Some("gpt-5.2"), 80000);
+    let mut calc = Calculator::default();
+    let before = calc
+        .calculate(&mut s.db, ACCOUNT, "plus", END, true, 7)
+        .unwrap();
+    assert_eq!((before.start, before.pt), (noon + 1000, 11.));
+    point(&mut s.db, noon + 60000, 32.);
+    let after = calc
+        .calculate(&mut s.db, ACCOUNT, "plus", END, true, 7)
+        .unwrap();
+    assert_eq!((after.start, after.pt), (DAY, 10.));
+    close(after.measured.unwrap().value, 10000.);
+    let retained: i64 =
+        s.db.query_row(
+            "SELECT count(*) FROM quota_observations WHERE source='log' AND used=29",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 1);
+}
+
+#[test]
 fn t10_parallel_elapsed_is_union_and_unknown_is_not_idle() {
     assert_eq!(
         elapsed_times([(Some(0), Some(8)), (Some(5), Some(10)), (Some(11), None)]),
