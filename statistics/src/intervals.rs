@@ -3,7 +3,7 @@
 use super::{ingest::Id, Result, DAY};
 use rusqlite::{params, Connection};
 
-pub const RULE: i64 = 2;
+pub const RULE: i64 = 3;
 pub const WEEK: i64 = 10080;
 pub const MIN_SIMILAR: usize = 3;
 pub const MIN_DATES: usize = 2;
@@ -14,9 +14,19 @@ pub const INPUT_RATIO: (f64, f64) = (0.67, 1.50);
 pub const STALE_MS: i64 = 2 * 60 * 60 * 1000;
 pub const TARGET: f64 = 10.0;
 pub const MIN_A: f64 = 5.0;
-pub const DAYS: i64 = 28;
+pub const COMPARISON_DAYS: [u32; 3] = [7, 14, 28];
+const MAX_COMPARISON_DAYS: u32 = COMPARISON_DAYS[COMPARISON_DAYS.len() - 1];
+pub const DEFAULT_COMPARISON_DAYS: u32 = MAX_COMPARISON_DAYS;
 const MAX_SPAN: i64 = 7 * DAY;
 const JITTER: i64 = 120_000;
+
+pub fn comparison_days(value: u32) -> u32 {
+    if COMPARISON_DAYS.contains(&value) {
+        value
+    } else {
+        DEFAULT_COMPARISON_DAYS
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -33,6 +43,8 @@ pub struct Point {
     pub reset: i64,
     pub step: f64,
     pub live: bool,
+    // Includes successful polls that returned only a non-weekly window.
+    pub previous_live_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +77,52 @@ fn same_deadline(a: Point, b: Point) -> bool {
     a.reset.abs_diff(b.reset) <= JITTER as u64
 }
 
-fn epochs(data: &[Point]) -> Vec<(Boundary, Vec<Point>)> {
+// A rollout may briefly repeat an older percentage between two equal
+// live readings. Only skip the isolated log point, never alter a live
+// reading or bridge an unobserved interval. The slice ends at as_of.
+fn isolated_log_dip(
+    epoch: Point,
+    before: Point,
+    data: &[Point],
+    i: usize,
+    gaps: &[GapSpan],
+) -> bool {
+    let log = data[i];
+    if !before.live || log.live || before.at >= log.at || !same_deadline(before, log) {
+        return false;
+    }
+    // Earlier one-step echoes may already have been skipped by the log-only
+    // rule. Do not use them to turn several reversals into a single dip.
+    if data[..i]
+        .iter()
+        .rev()
+        .take_while(|p| p.at > before.at)
+        .any(|p| p.used != before.used)
+    {
+        return false;
+    }
+    let Some(after) = data[i + 1..]
+        .iter()
+        .take_while(|&&p| {
+            p.at - before.at <= JITTER
+                && p.at < before.reset.min(log.reset)
+                && p.used == before.used
+                && same_deadline(epoch, p)
+                && same_deadline(before, p)
+                && same_deadline(log, p)
+        })
+        .find(|p| p.live)
+    else {
+        return false;
+    };
+    log.at < after.at
+        && after.previous_live_at == Some(before.at)
+        && !gaps
+            .iter()
+            .any(|&(a, b, _)| b >= before.at && a <= after.at)
+}
+
+fn epochs(data: &[Point], gaps: &[GapSpan]) -> Vec<(Boundary, Vec<Point>)> {
     let mut groups: Vec<(Boundary, Vec<Point>)> = Vec::new();
     for (i, &p) in data.iter().enumerate() {
         let boundary = if let Some((_, group)) = groups.last() {
@@ -77,6 +134,9 @@ fn epochs(data: &[Point]) -> Vec<(Boundary, Vec<Point>)> {
                     Boundary::Discontinuity
                 }
             } else if p.used < prev.used {
+                if isolated_log_dip(group[0], prev, data, i, gaps) {
+                    continue;
+                }
                 // Simultaneous streams can re-emit a cached, one-step older
                 // value. Only skip it after corroboration, never forecast a
                 // rebound, and never smooth a live recovery.
@@ -116,10 +176,10 @@ type GapSpan = (i64, i64, Gap);
 // Generate each endpoint at most once. The regular partition is fixed before
 // examining output. Additional candidates may move a rejected historical end
 // back one observed level. The caller never accepts overlapping references.
-fn candidates(data: &[Point], gaps: &[GapSpan]) -> Vec<Period> {
+fn candidates(data: &[Point], gaps: &[GapSpan], days: u32) -> Vec<Period> {
     let mut periods = Vec::new();
     let mut earliest = 0;
-    for (boundary, group) in epochs(data).into_iter().rev() {
+    for (boundary, group) in epochs(data, gaps).into_iter().rev() {
         let mut end_ix = group.len() - 1;
         let mut next_regular = end_ix;
         loop {
@@ -139,7 +199,9 @@ fn candidates(data: &[Point], gaps: &[GapSpan]) -> Vec<Period> {
                 break;
             }
             if current {
-                earliest = start.at - DAYS * DAY;
+                // A and the current 10pt interval do not depend on the baseline.
+                // Apply this cutoff to both regular and shifted references.
+                earliest = start.at - i64::from(days) * DAY;
             }
             let regular = end_ix == next_regular;
             if regular {
@@ -188,9 +250,12 @@ impl Timeline {
         plan: &str,
         as_of: i64,
         after: Option<i64>,
+        days: u32,
     ) -> Result<Vec<Period>> {
         let minutes = WEEK;
-        let since = as_of - (DAYS + 7) * DAY;
+        // Keep enough quota points for the longest selectable baseline plus
+        // the current interval. Widening the baseline can reuse this timeline.
+        let since = as_of - i64::from(MAX_COMPARISON_DAYS) * DAY - MAX_SPAN;
         let mut from = after.map_or(since, |t| since.max(t.saturating_add(1)));
         let mut cutoff = since;
         // A change can be observed even if that plan exposes only a short
@@ -215,8 +280,13 @@ impl Timeline {
         self.data.retain(|p| p.at >= cutoff);
         self.invalid.retain(|g| g.1 >= cutoff);
         let mut query = db.prepare_cached(
-            "SELECT at_ms,used,reset_ms,step,source='live',conflict,plan FROM quota_observations
-        WHERE account=?1 AND minutes=?2 AND at_ms BETWEEN ?3 AND ?4 ORDER BY at_ms,source",
+            "SELECT at_ms,used,reset_ms,step,source='live',conflict,plan,
+                CASE WHEN source='live' THEN (
+                    SELECT max(prev.at_ms) FROM quota_observations prev
+                    WHERE prev.source='live' AND prev.at_ms < q.at_ms
+                ) END
+             FROM quota_observations q
+             WHERE account=?1 AND minutes=?2 AND at_ms BETWEEN ?3 AND ?4 ORDER BY at_ms,source",
         )?;
         let rows = query.query_map(params![account, minutes, from, as_of], |r| {
             Ok((
@@ -226,6 +296,7 @@ impl Timeline {
                     reset: r.get::<_, Option<i64>>(2)?.unwrap_or_default(),
                     step: r.get(3)?,
                     live: r.get(4)?,
+                    previous_live_at: r.get(7)?,
                 },
                 r.get::<_, bool>(5)?,
                 r.get::<_, Option<String>>(6)?,
@@ -274,7 +345,7 @@ impl Timeline {
         })? {
             gaps.push(row?);
         }
-        Ok(candidates(data, &gaps))
+        Ok(candidates(data, &gaps, days))
     }
 }
 
@@ -286,6 +357,7 @@ fn partition(data: &[Point], gaps: &[(i64, i64)]) -> Vec<Period> {
             .iter()
             .map(|&(a, b)| (a, b, Gap::Missing))
             .collect::<Vec<_>>(),
+        DEFAULT_COMPARISON_DAYS,
     )
     .into_iter()
     .filter(|p| p.regular)
@@ -302,6 +374,7 @@ mod tests {
             reset: r,
             step: 1.,
             live: true,
+            previous_live_at: None,
         }
     }
     #[test]
@@ -312,7 +385,7 @@ mod tests {
             p(DAY, 3, 8 * DAY),
             p(DAY + 1000, 5, 8 * DAY),
         ];
-        let sections = epochs(&rows);
+        let sections = epochs(&rows, &[]);
         assert_eq!(sections.len(), 2);
         assert_eq!(sections[1].0, Boundary::Reset);
         let consumed: Vec<_> = sections
@@ -323,7 +396,7 @@ mod tests {
         let mut grant = rows;
         grant[2] = p(3, 3, DAY);
         grant[3] = p(4, 5, DAY);
-        assert_eq!(epochs(&grant)[1].0, Boundary::Recovery);
+        assert_eq!(epochs(&grant, &[])[1].0, Boundary::Recovery);
         let ranges = partition(
             &[p(0, 3, DAY), p(1, 19, DAY), p(2, 30, DAY), p(3, 32, DAY)],
             &[(1, 1)],
@@ -335,12 +408,57 @@ mod tests {
     }
 
     #[test]
+    fn only_an_isolated_log_dip_between_equal_live_points_is_ignored() {
+        let log = |at, used| Point {
+            live: false,
+            ..p(at, used, DAY)
+        };
+        let next_live = |at, used, reset| Point {
+            previous_live_at: Some(1000),
+            ..p(at, used, reset)
+        };
+        let rows = [
+            p(0, 30, DAY),
+            p(1000, 32, DAY),
+            log(2000, 29),
+            log(3000, 32),
+            next_live(1000 + JITTER, 32, DAY),
+            p(2 * JITTER, 40, DAY),
+        ];
+        let latest = partition(&rows, &[])[0];
+        assert_eq!((latest.start.at, latest.pt()), (0, 10.));
+        // The following log is not proof, and no future live point is used.
+        assert_eq!(epochs(&rows[..4], &[]).len(), 2);
+        assert_eq!(epochs(&rows, &[(1500, 1600, Gap::Missing)]).len(), 2);
+        let mut drift = rows;
+        drift[0].reset -= JITTER;
+        drift[4].reset += 1;
+        assert_eq!(epochs(&drift, &[])[1].0, Boundary::Recovery);
+        let mut multiple = rows.to_vec();
+        multiple.splice(2..2, [log(1100, 31), log(1200, 32)]);
+        assert_eq!(epochs(&multiple, &[])[1].0, Boundary::Recovery);
+        for (index, replacement) in [
+            (1, log(1000, 32)),
+            (2, p(2000, 29, DAY)),
+            (3, log(3000, 30)),
+            (4, next_live(1000 + JITTER + 1, 32, DAY)),
+            (4, next_live(1000 + JITTER, 31, DAY)),
+            (4, next_live(1000 + JITTER, 33, DAY)),
+            (4, next_live(1000 + JITTER, 32, 2 * DAY)),
+        ] {
+            let mut changed = rows;
+            changed[index] = replacement;
+            assert_eq!(epochs(&changed, &[])[1].0, Boundary::Recovery);
+        }
+    }
+
+    #[test]
     fn cached_reversals_need_proof_and_live_recoveries_are_kept() {
         let mut rows = [p(0, 10, DAY), p(1, 9, DAY), p(2, 10, DAY), p(3, 20, DAY)];
-        assert_eq!(epochs(&rows).len(), 2);
+        assert_eq!(epochs(&rows, &[]).len(), 2);
         rows.iter_mut().for_each(|r| r.live = false);
-        assert_eq!(epochs(&rows[..2]).len(), 2);
-        assert_eq!(epochs(&rows).len(), 1);
+        assert_eq!(epochs(&rows[..2], &[]).len(), 2);
+        assert_eq!(epochs(&rows, &[]).len(), 1);
         assert_eq!(partition(&rows, &[])[0].start.at, 0);
     }
 }

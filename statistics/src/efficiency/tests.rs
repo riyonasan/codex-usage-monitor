@@ -1,4 +1,5 @@
 use super::*;
+use crate::DEFAULT_COMPARISON_DAYS as DAYS;
 use crate::{ingest::Quota, store::Store};
 use rusqlite::OpenFlags;
 use tempfile::{tempdir, TempDir};
@@ -68,11 +69,131 @@ fn example() -> (TempDir, Store) {
 }
 fn snapshot(s: &mut Store) -> Snapshot {
     Calculator::default()
-        .calculate(&mut s.db, ACCOUNT, "plus", END, true)
+        .calculate(&mut s.db, ACCOUNT, "plus", END, true, DAYS)
         .unwrap()
 }
 fn close(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-7, "{a} != {b}");
+}
+
+#[test]
+fn switching_lookback_rebuilds_both_baselines_at_the_same_endpoint() {
+    let dir = tempdir().unwrap();
+    let mut s = Store::open(dir.path(), "test").unwrap();
+    let start = 30 * DAY;
+    let end = start + DAY / 2;
+    // Distinct weekly deadlines, including references exactly at each cutoff.
+    for (ago, tokens) in [
+        (29, 9000),
+        (28, 5000),
+        (21, 4000),
+        (14, 3000),
+        (8, 2000),
+        (7, 1000),
+        (5, 1000),
+        (3, 1000),
+        (0, 1500),
+    ] {
+        let t = start - ago * DAY;
+        for (at, used) in [(t, 0.), (t + DAY / 2, 10.)] {
+            point(&mut s.db, at, used);
+            s.db.execute(
+                "UPDATE quota_observations SET reset_ms=?1 WHERE at_ms=?2",
+                [t + DAY, at],
+            )
+            .unwrap();
+        }
+        output(&mut s.db, t + DAY / 2, ago, Some("gpt-5.2"), tokens);
+    }
+    let mut calc = Calculator::default();
+    for (days, count, total) in [
+        (28, 7, 17000.),
+        (7, 3, 3000.),
+        (14, 5, 8000.),
+        (28, 7, 17000.),
+    ] {
+        let snap = calc
+            .calculate(&mut s.db, ACCOUNT, "plus", end, true, days)
+            .unwrap();
+        assert_eq!((snap.start, snap.end, snap.pt), (start, end, 10.));
+        assert_eq!((snap.references, snap.matched), (count, count));
+        close(snap.measured.unwrap().value, 150.);
+        let expected = 1500. * 100. * count as f64 / total;
+        close(snap.overall.unwrap().value, expected);
+        close(snap.adjusted.unwrap().value, expected);
+        let first: i64 =
+            s.db.query_row(
+                "SELECT min(start_ms) FROM intervals WHERE NOT current",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(first, start - i64::from(days) * DAY);
+    }
+    // A shorter period cannot borrow an older match to avoid showing a hold.
+    s.db.execute(
+        "UPDATE usage_events SET model='gpt-5.1' WHERE at_ms=?1",
+        [end - 5 * DAY],
+    )
+    .unwrap();
+    let short = calc
+        .calculate(&mut s.db, ACCOUNT, "plus", end, true, 7)
+        .unwrap();
+    assert_eq!(
+        (short.hold, short.matched, short.references),
+        (Hold::FewMatches, 2, 3)
+    );
+    assert!(short.adjusted.is_none());
+    close(short.overall.unwrap().value, 150.);
+    let long = calc
+        .calculate(&mut s.db, ACCOUNT, "plus", end, true, 14)
+        .unwrap();
+    assert_eq!(
+        (long.hold, long.matched, long.references),
+        (Hold::Ready, 4, 5)
+    );
+}
+
+#[test]
+fn late_live_confirmation_rebuilds_the_interval_without_removing_raw_data() {
+    let dir = tempdir().unwrap();
+    let mut s = Store::open(dir.path(), "test").unwrap();
+    let noon = 2 * DAY;
+    for (at, used) in [
+        (DAY, 30.),
+        (noon, 32.),
+        (noon + 1000, 29.),
+        (noon + 2000, 32.),
+        (END, 40.),
+    ] {
+        point(&mut s.db, at, used);
+    }
+    s.db.execute(
+        "UPDATE quota_observations SET source='log' WHERE at_ms>?1 AND at_ms<?2",
+        [noon, END],
+    )
+    .unwrap();
+    output(&mut s.db, noon, 1, Some("gpt-5.2"), 20000);
+    output(&mut s.db, END, 2, Some("gpt-5.2"), 80000);
+    let mut calc = Calculator::default();
+    let before = calc
+        .calculate(&mut s.db, ACCOUNT, "plus", END, true, 7)
+        .unwrap();
+    assert_eq!((before.start, before.pt), (noon + 1000, 11.));
+    point(&mut s.db, noon + 60000, 32.);
+    let after = calc
+        .calculate(&mut s.db, ACCOUNT, "plus", END, true, 7)
+        .unwrap();
+    assert_eq!((after.start, after.pt), (DAY, 10.));
+    close(after.measured.unwrap().value, 10000.);
+    let retained: i64 =
+        s.db.query_row(
+            "SELECT count(*) FROM quota_observations WHERE source='log' AND used=29",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 1);
 }
 
 #[test]
@@ -100,13 +221,13 @@ fn t11_small_delta_and_mixed_models_never_allocate_shared_cost() {
     assert!(held.measured.is_none() && held.adjusted.is_none());
     point(&mut s.db, END + 1, 7.);
     let a = Calculator::default()
-        .calculate(&mut s.db, ACCOUNT, "plus", END + 1, true)
+        .calculate(&mut s.db, ACCOUNT, "plus", END + 1, true, DAYS)
         .unwrap();
     close(a.measured.unwrap().value, 50.);
     assert!(a.adjusted.is_none() && a.provisional);
     point(&mut s.db, END + 2, 12.);
     let b = Calculator::default()
-        .calculate(&mut s.db, ACCOUNT, "plus", END + 2, true)
+        .calculate(&mut s.db, ACCOUNT, "plus", END + 2, true, DAYS)
         .unwrap();
     assert_eq!(b.pt, 10.);
     assert_eq!(b.hold, Hold::Unobserved);
@@ -217,7 +338,7 @@ fn unconfirmed_is_provisional_and_only_corroborated_non_reviews_can_support_comp
     let snap = snapshot(&mut s);
     assert!(snap.provisional && snap.adjusted.is_some());
     let confirmed = Calculator::default()
-        .calculate(&mut s.db, ACCOUNT, "plus", END, false)
+        .calculate(&mut s.db, ACCOUNT, "plus", END, false, DAYS)
         .unwrap();
     assert!(confirmed.measured.is_none() && confirmed.adjusted.is_none());
     s.db.execute(
@@ -275,14 +396,14 @@ fn shifted_matches_remain_disjoint_and_two_dates_are_required() {
             }
         }
         let a = Calculator::default()
-            .calculate(&mut s.db, ACCOUNT, "plus", DAY + 11 * spacing, true)
+            .calculate(&mut s.db, ACCOUNT, "plus", DAY + 11 * spacing, true, DAYS)
             .unwrap();
         if spacing == 1000 {
             assert!(a.adjusted.is_none());
             s.db.execute("UPDATE usage_events SET model='gpt-5.2'", [])
                 .unwrap();
             let b = Calculator::default()
-                .calculate(&mut s.db, ACCOUNT, "plus", DAY + 11 * spacing, true)
+                .calculate(&mut s.db, ACCOUNT, "plus", DAY + 11 * spacing, true, DAYS)
                 .unwrap();
             assert_eq!(b.hold, Hold::FewDays);
         } else {
@@ -311,7 +432,7 @@ fn shifted_matches_cannot_displace_a_fixed_match() {
         }
     }
     let snap = Calculator::default()
-        .calculate(&mut s.db, ACCOUNT, "plus", at(16), true)
+        .calculate(&mut s.db, ACCOUNT, "plus", at(16), true, DAYS)
         .unwrap();
     assert_eq!(snap.matched, 2);
     assert_eq!(snap.hold, Hold::FewMatches);
@@ -329,7 +450,7 @@ fn shifted_matches_cannot_displace_a_fixed_match() {
 fn zero_all_interval_baseline_does_not_suppress_a_valid_adjusted_rate() {
     let (_dir, s) = example();
     let mut periods = Calculator::default()
-        .samples(&s.db, ACCOUNT, "plus", END, true)
+        .samples(&s.db, ACCOUNT, "plus", END, true, DAYS)
         .unwrap();
     for sample in &mut periods[1..4] {
         sample.range.regular = false;
@@ -356,7 +477,7 @@ fn non_uniform_ref_points_are_summed_before_division() {
         }
     }
     let a = Calculator::default()
-        .calculate(&mut s.db, ACCOUNT, "plus", 5 * DAY, true)
+        .calculate(&mut s.db, ACCOUNT, "plus", 5 * DAY, true, DAYS)
         .unwrap();
     close(a.overall.unwrap().value, 100. * 40. / 30.);
     close(a.adjusted.unwrap().value, 100. * 40. / 30.);
@@ -383,7 +504,7 @@ fn t17_read_only_guide_recomputes_before_and_after_late_events_and_deletion() {
     assert!(stmt.readonly());
     let mut verify = |s: &mut Store, value: f64| {
         let snap = calc
-            .calculate(&mut s.db, ACCOUNT, "plus", END, true)
+            .calculate(&mut s.db, ACCOUNT, "plus", END, true, DAYS)
             .unwrap();
         let a = snap.measured.unwrap();
         let b = snap.adjusted.unwrap();
@@ -429,7 +550,7 @@ fn t17_read_only_guide_recomputes_before_and_after_late_events_and_deletion() {
     s.erase(END - 1, END).unwrap();
     assert!(stmt.query([ACCOUNT]).unwrap().next().unwrap().is_none());
     assert!(calc
-        .calculate(&mut s.db, ACCOUNT, "plus", END, true)
+        .calculate(&mut s.db, ACCOUNT, "plus", END, true, DAYS)
         .unwrap()
         .adjusted
         .is_none());
@@ -446,13 +567,13 @@ fn account_or_contract_switch_drops_cached_comparison() {
         let (_dir, mut s) = example();
         let mut calc = Calculator::default();
         assert!(calc
-            .calculate(&mut s.db, ACCOUNT, "plus", END, true)
+            .calculate(&mut s.db, ACCOUNT, "plus", END, true, DAYS)
             .unwrap()
             .adjusted
             .is_some());
         s.db.execute(sql, []).unwrap();
         let snap = calc
-            .calculate(&mut s.db, ACCOUNT, "plus", END, true)
+            .calculate(&mut s.db, ACCOUNT, "plus", END, true, DAYS)
             .unwrap();
         assert!(snap.measured.is_some() && snap.adjusted.is_none() && snap.references == 0);
     }
@@ -460,7 +581,7 @@ fn account_or_contract_switch_drops_cached_comparison() {
 
 /// Local replay reports aggregates only. Evaluate each new high once, as of
 /// that observation. Do not use future observations to confirm a reversal.
-pub(crate) fn replay(db: &Connection, until: i64) {
+pub(crate) fn replay(db: &Connection, until: i64, days: u32) {
     use std::time::Instant;
     let Ok((id,plan))=db.query_row(
         "SELECT account,plan FROM quota_observations WHERE minutes=10080 AND account<>zeroblob(16) AND plan IS NOT NULL AND at_ms<=?1 ORDER BY at_ms DESC LIMIT 1",
@@ -500,7 +621,7 @@ pub(crate) fn replay(db: &Connection, until: i64) {
         }
         high = used;
         let start = Instant::now();
-        let samples = calc.samples(db, id, &plan, at, true).unwrap();
+        let samples = calc.samples(db, id, &plan, at, true, days).unwrap();
         if !samples.first().is_some_and(|s| s.range.end.at == at) {
             continue;
         }
@@ -553,7 +674,7 @@ pub(crate) fn replay(db: &Connection, until: i64) {
         v.get(((v.len().saturating_sub(1)) as f64 * p).round() as usize)
             .copied()
     }
-    println!("highs {}; A {a_count}; 10pt {trials}; 3+ references {enough}; fixed {fixed}; final {matched}; last 7d {recent}/{recent_n}; covers 100 {neutral}; holds {reasons:?}",times.len());
+    println!("comparison {days}d; highs {}; A {a_count}; 10pt {trials}; 3+ references {enough}; fixed {fixed}; final {matched}; last 7d {recent}/{recent_n}; covers 100 {neutral}; holds {reasons:?}",times.len());
     println!("consecutive 1pt pairs {} absolute change p50 {:?} p95 {:?}; median B rounding span {:?}; compute ms p50 {:?} p95 {:?}; latest {:.1}pt A {} B {:?} matches {}",
         changes.len(),percentile(&mut changes,0.5),percentile(&mut changes,0.95),percentile(&mut widths,0.5),
         percentile(&mut times,0.5),percentile(&mut times,0.95),latest.pt,latest.measured.is_some(),latest.hold,latest.matched);

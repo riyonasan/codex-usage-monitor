@@ -406,6 +406,7 @@ impl Calculator {
         plan: &str,
         as_of: i64,
         include_unknown: bool,
+        days: u32,
     ) -> Result<Vec<Sample>> {
         if self.previous.is_none() {
             db.execute_batch(WATCH)?;
@@ -420,7 +421,7 @@ impl Calculator {
             self.timeline = Timeline::default();
             self.slices.clear();
         }
-        let ranges = self.timeline.read(db, account, plan, as_of, after)?;
+        let ranges = self.timeline.read(db, account, plan, as_of, after, days)?;
         let mut endpoints = BTreeSet::new();
         for r in &ranges {
             endpoints.insert(r.start.at);
@@ -467,11 +468,12 @@ impl Calculator {
         plan: &str,
         as_of: i64,
         include_unknown: bool,
+        days: u32,
     ) -> Result<Snapshot> {
         if account == UNKNOWN_ACCOUNT {
             return Ok(Snapshot::default());
         }
-        let samples = self.samples(db, account, plan, as_of, include_unknown)?;
+        let samples = self.samples(db, account, plan, as_of, include_unknown, days)?;
         if !samples
             .first()
             .is_some_and(|s| s.range.current && s.range.end.at == as_of)
